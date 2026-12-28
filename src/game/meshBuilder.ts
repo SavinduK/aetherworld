@@ -1,6 +1,5 @@
 import { computeFacetColor, getLodLinearColor, RgbColor } from './biomes';
 import { getLakesNearBounds, lakeNormalizedDist } from './lakes';
-import { hash2D, mix32 } from './noise';
 import { sampleBaseHeightOnly, sampleTerrainFull } from './terrainMath';
 import {
   CHUNK_SIZE,
@@ -11,11 +10,14 @@ import {
   WaterMeshPayload,
 } from './types';
 
+const UV_SCALE = 0.085; // ~11.8 m per seamless procedural detail tile
+
 function writeVertex(
   pos: Float32Array,
   norm: Float32Array,
   col: Float32Array,
   lodCol: Float32Array,
+  uvs: Float32Array,
   vIdx: number,
   x: number,
   y: number,
@@ -25,6 +27,8 @@ function writeVertex(
   nz: number,
   c: RgbColor,
   lc: RgbColor,
+  u: number,
+  v: number,
 ): void {
   const o = vIdx * 3;
   pos[o] = x;
@@ -39,20 +43,24 @@ function writeVertex(
   lodCol[o] = lc.r;
   lodCol[o + 1] = lc.g;
   lodCol[o + 2] = lc.b;
+  const uo = vIdx * 2;
+  uvs[uo] = u;
+  uvs[uo + 1] = v;
 }
 
 /**
  * Pure CPU chunk geometry builder (safe inside Web Workers).
  * Produces:
- *  - Non-indexed flat-shaded terrain BufferGeometry arrays with crisp facet normals & colors
- *  - Vertical border skirts along all 4 chunk edges to hide cracks between LOD tiers
- *  - Optional ocean water mesh (when any corner/cell drops below sea level + wave margin)
- *  - Optional inland lake water meshes clipped to each lake basin at its fixed waterLevel
+ *  - Indexed shared-vertex smooth terrain BufferGeometry arrays (~5–6× fewer vertices than non-indexed)
+ *  - Smooth central-difference normals (fixed global epsilon along chunk borders for zero seam creases)
+ *  - Smooth world-space UVs for subtle organic grass/soil detail & bump mapping
+ *  - Vertical border skirts along all 4 edges reusing top edge vertices to hide LOD cracks seamlessly
+ *  - Optional ocean water mesh and inland lake water meshes clipped to each basin's fixed waterLevel
  */
 export function buildChunkPayload(req: ChunkBuildRequest): ChunkBuildResult {
   const { id, seedHash, cx, cz, lod } = req;
   const step = LOD_SPACINGS[lod];
-  const segs = CHUNK_SIZE / step; // 64, 32, 16, or 8
+  const segs = CHUNK_SIZE / step; // 128, 64, 32, 16, or 8
   const gridW = segs + 1;
 
   const worldOriginX = cx * CHUNK_SIZE;
@@ -60,14 +68,17 @@ export function buildChunkPayload(req: ChunkBuildRequest): ChunkBuildResult {
 
   // Query all active inland lakes near this chunk once for speed and guaranteed consistency
   const lakes = getLakesNearBounds(
-    worldOriginX,
-    worldOriginX + CHUNK_SIZE,
-    worldOriginZ,
-    worldOriginZ + CHUNK_SIZE,
+    worldOriginX - 8,
+    worldOriginX + CHUNK_SIZE + 8,
+    worldOriginZ - 8,
+    worldOriginZ + CHUNK_SIZE + 8,
     seedHash,
     sampleBaseHeightOnly,
   );
 
+  // Sample heights with a 1-vertex padded border so interior smooth normals need zero extra lookups
+  const padW = gridW + 2;
+  const padHeights = new Float32Array(padW * padW);
   const vertCount = gridW * gridW;
   const heights = new Float32Array(vertCount);
   const inLakeArr = new Uint8Array(vertCount);
@@ -78,195 +89,228 @@ export function buildChunkPayload(req: ChunkBuildRequest): ChunkBuildResult {
   let maxY = -Infinity;
   let hasOcean = false;
 
-  for (let gz = 0; gz < gridW; gz++) {
+  for (let pz = 0; pz < padW; pz++) {
+    const gz = pz - 1;
     const wz = worldOriginZ + gz * step;
-    for (let gx = 0; gx < gridW; gx++) {
+    const insideZ = gz >= 0 && gz <= segs;
+    for (let px = 0; px < padW; px++) {
+      const gx = px - 1;
       const wx = worldOriginX + gx * step;
-      const idx = gz * gridW + gx;
       const s = sampleTerrainFull(wx, wz, seedHash, lakes);
-      heights[idx] = s.height;
-      inLakeArr[idx] = s.inLake ? 1 : 0;
-      lakeWaterArr[idx] = s.lakeWaterLevel ?? -9999;
-      shoreArr[idx] = s.shoreFactor;
+      padHeights[pz * padW + px] = s.height;
 
-      if (s.height < minY) minY = s.height;
-      if (s.height > maxY) maxY = s.height;
-      if (s.height < SEA_LEVEL + 0.85) hasOcean = true;
+      if (insideZ && gx >= 0 && gx <= segs) {
+        const idx = gz * gridW + gx;
+        heights[idx] = s.height;
+        inLakeArr[idx] = s.inLake ? 1 : 0;
+        lakeWaterArr[idx] = s.lakeWaterLevel ?? -9999;
+        shoreArr[idx] = s.shoreFactor;
+
+        if (s.height < minY) minY = s.height;
+        if (s.height > maxY) maxY = s.height;
+        if (s.height < SEA_LEVEL + 0.85) hasOcean = true;
+      }
     }
   }
 
-  // Terrain triangles: 2 per quad + 2 per skirt edge segment on all 4 sides
+  // Shared vertices: surface grid + 4 rows of bottom skirt vertices (top skirt reuses surface edge verts)
+  const skirtVertCount = gridW * 4;
+  const totalVerts = vertCount + skirtVertCount;
+
   const surfaceTriCount = segs * segs * 2;
   const skirtTriCount = segs * 4 * 2;
-  const totalTriCount = surfaceTriCount + skirtTriCount;
-  const totalVerts = totalTriCount * 3;
+  const totalIndices = (surfaceTriCount + skirtTriCount) * 3;
 
   const positions = new Float32Array(totalVerts * 3);
   const normals = new Float32Array(totalVerts * 3);
   const colors = new Float32Array(totalVerts * 3);
   const lodColors = new Float32Array(totalVerts * 3);
+  const uvs = new Float32Array(totalVerts * 2);
+  const indices = new Uint16Array(totalIndices);
 
   const baseLodColor = getLodLinearColor(lod);
-  const facetColor: RgbColor = { r: 0, g: 0, b: 0 };
-  const lodFacetColor: RgbColor = { r: 0, g: 0, b: 0 };
-  const skirtColor: RgbColor = { r: 0, g: 0, b: 0 };
-  const skirtSeed = mix32(seedHash ^ 0x55aa33cc);
-  const skirtDepth = Math.max(10, step * 1.6);
-
-  let vCursor = 0;
-
-  const emitTri = (
-    ax: number, ay: number, az: number,
-    bx: number, by: number, bz: number,
-    cxp: number, cyp: number, czp: number,
-    inLake: boolean,
-    lakeWaterLevel: number | null,
-    shoreFactor: number,
-    isSkirt: boolean,
-  ): void => {
-    const ux = bx - ax;
-    const uy = by - ay;
-    const uz = bz - az;
-    const vx = cxp - ax;
-    const vy = vyOf(cyp, ay);
-    const vz = czp - az;
-
-    let nx = uy * vz - uz * vy;
-    let ny = uz * vx - ux * vz;
-    let nz = ux * vy - uy * vx;
-    const len = Math.hypot(nx, ny, nz) || 1;
-    nx /= len;
-    ny /= len;
-    nz /= len;
-
-    const midX = worldOriginX + (ax + bx + cxp) / 3;
-    const midY = (ay + by + cyp) / 3;
-    const midZ = worldOriginZ + (az + bz + czp) / 3;
-
-    if (isSkirt) {
-      // Darken skirt slightly so edges look solid and grounded even at extreme angles
-      computeFacetColor(midX, midY, midZ, 0, 1, 0, seedHash, inLake, lakeWaterLevel, shoreFactor, skirtColor);
-      facetColor.r = skirtColor.r * 0.85;
-      facetColor.g = skirtColor.g * 0.85;
-      facetColor.b = skirtColor.b * 0.85;
-      lodFacetColor.r = baseLodColor.r * 0.72;
-      lodFacetColor.g = baseLodColor.g * 0.72;
-      lodFacetColor.b = baseLodColor.b * 0.72;
-    } else {
-      computeFacetColor(midX, midY, midZ, nx, ny, nz, seedHash, inLake, lakeWaterLevel, shoreFactor, facetColor);
-      const lJitter = 0.88 + hash2D(Math.floor(midX * 0.5), Math.floor(midZ * 0.5), skirtSeed) * 0.24;
-      lodFacetColor.r = baseLodColor.r * lJitter;
-      lodFacetColor.g = baseLodColor.g * lJitter;
-      lodFacetColor.b = baseLodColor.b * lJitter;
-    }
-
-    writeVertex(positions, normals, colors, lodColors, vCursor++, ax, ay, az, nx, ny, nz, facetColor, lodFacetColor);
-    writeVertex(positions, normals, colors, lodColors, vCursor++, bx, by, bz, nx, ny, nz, facetColor, lodFacetColor);
-    writeVertex(positions, normals, colors, lodColors, vCursor++, cxp, cyp, czp, nx, ny, nz, facetColor, lodFacetColor);
+  const vertColor: RgbColor = { r: 0, g: 0, b: 0 };
+  const skirtLodColor: RgbColor = {
+    r: baseLodColor.r * 0.78,
+    g: baseLodColor.g * 0.78,
+    b: baseLodColor.b * 0.78,
   };
+  const skirtDepth = Math.max(10, step * 1.6);
+  const borderEps = 4.0;
+  const invTwoStep = 1 / (2 * step);
+  const invTwoBorderEps = 1 / (2 * borderEps);
 
-  // Surface quads with deterministic diagonal alternation to avoid directional ridge artifacts
+  // 1. Emit shared surface vertices with smooth analytical-style central-difference normals
+  for (let gz = 0; gz < gridW; gz++) {
+    const lz = gz * step;
+    const wz = worldOriginZ + lz;
+    const isEdgeZ = gz === 0 || gz === segs;
+    const pz = gz + 1;
+
+    for (let gx = 0; gx < gridW; gx++) {
+      const lx = gx * step;
+      const wx = worldOriginX + lx;
+      const idx = gz * gridW + gx;
+      const y = heights[idx];
+      const isEdge = isEdgeZ || gx === 0 || gx === segs;
+
+      let dhdx: number;
+      let dhdz: number;
+      if (isEdge) {
+        // Fixed global epsilon guarantees bit-matched normals across mismatched LOD chunk edges
+        const hL = sampleTerrainFull(wx - borderEps, wz, seedHash, lakes).height;
+        const hR = sampleTerrainFull(wx + borderEps, wz, seedHash, lakes).height;
+        const hD = sampleTerrainFull(wx, wz - borderEps, seedHash, lakes).height;
+        const hU = sampleTerrainFull(wx, wz + borderEps, seedHash, lakes).height;
+        dhdx = (hR - hL) * invTwoBorderEps;
+        dhdz = (hU - hD) * invTwoBorderEps;
+      } else {
+        const px = gx + 1;
+        const hL = padHeights[pz * padW + (px - 1)];
+        const hR = padHeights[pz * padW + (px + 1)];
+        const hD = padHeights[(pz - 1) * padW + px];
+        const hU = padHeights[(pz + 1) * padW + px];
+        dhdx = (hR - hL) * invTwoStep;
+        dhdz = (hU - hD) * invTwoStep;
+      }
+
+      let nx = -dhdx;
+      let ny = 1;
+      let nz = -dhdz;
+      const len = Math.hypot(nx, ny, nz) || 1;
+      nx /= len;
+      ny /= len;
+      nz /= len;
+
+      const lakeFlag = inLakeArr[idx] === 1;
+      const lakeWL = lakeFlag ? lakeWaterArr[idx] : null;
+      computeFacetColor(wx, y, wz, nx, ny, nz, seedHash, lakeFlag, lakeWL, shoreArr[idx], vertColor);
+
+      writeVertex(
+        positions, normals, colors, lodColors, uvs, idx,
+        lx, y, lz,
+        nx, ny, nz,
+        vertColor, baseLodColor,
+        wx * UV_SCALE, wz * UV_SCALE,
+      );
+    }
+  }
+
+  // 2. Emit surface triangle indices (shared vertices = silky-smooth GPU interpolation!)
+  let iCursor = 0;
   for (let gz = 0; gz < segs; gz++) {
-    const z0 = gz * step;
-    const z1 = z0 + step;
     for (let gx = 0; gx < segs; gx++) {
-      const x0 = gx * step;
-      const x1 = x0 + step;
-
       const i00 = gz * gridW + gx;
       const i10 = i00 + 1;
       const i01 = i00 + gridW;
       const i11 = i01 + 1;
 
-      const y00 = heights[i00];
-      const y10 = heights[i10];
-      const y01 = heights[i01];
-      const y11 = heights[i11];
-
-      const lakeFlag = (inLakeArr[i00] | inLakeArr[i10] | inLakeArr[i01] | inLakeArr[i11]) === 1;
-      const lakeWL = lakeFlag
-        ? Math.max(lakeWaterArr[i00], lakeWaterArr[i10], lakeWaterArr[i01], lakeWaterArr[i11])
-        : null;
-      const shore = Math.max(shoreArr[i00], shoreArr[i10], shoreArr[i01], shoreArr[i11]);
-
-      // Deterministic diagonal flip breaks artificial quad grid sheen for crisp organic facets
-      const flip = ((Math.floor((worldOriginX + x0) / step) + Math.floor((worldOriginZ + z0) / step)) & 1) === 1;
-
+      const flip = ((Math.floor((worldOriginX + gx * step) / step) + Math.floor((worldOriginZ + gz * step) / step)) & 1) === 1;
       if (flip) {
-        // CCW winding facing +Y
-        emitTri(x0, y00, z0, x0, y01, z1, x1, y10, z0, lakeFlag, lakeWL, shore, false);
-        emitTri(x1, y10, z0, x0, y01, z1, x1, y11, z1, lakeFlag, lakeWL, shore, false);
+        // CCW facing +Y
+        indices[iCursor++] = i00;
+        indices[iCursor++] = i01;
+        indices[iCursor++] = i10;
+        indices[iCursor++] = i10;
+        indices[iCursor++] = i01;
+        indices[iCursor++] = i11;
       } else {
-        emitTri(x0, y00, z0, x0, y01, z1, x1, y11, z1, lakeFlag, lakeWL, shore, false);
-        emitTri(x0, y00, z0, x1, y11, z1, x1, y10, z0, lakeFlag, lakeWL, shore, false);
+        indices[iCursor++] = i00;
+        indices[iCursor++] = i01;
+        indices[iCursor++] = i11;
+        indices[iCursor++] = i00;
+        indices[iCursor++] = i11;
+        indices[iCursor++] = i10;
       }
     }
   }
 
-  // Border skirts (drop downward around all 4 edges to hide cracks between mismatched LOD chunks)
+  // Helper to duplicate a surface edge vertex downward for a seamless skirt
+  const writeSkirtBottom = (srcIdx: number, dstIdx: number): void => {
+    const so = srcIdx * 3;
+    const do3 = dstIdx * 3;
+    positions[do3] = positions[so];
+    positions[do3 + 1] = positions[so + 1] - skirtDepth;
+    positions[do3 + 2] = positions[so + 2];
+    normals[do3] = normals[so];
+    normals[do3 + 1] = normals[so + 1];
+    normals[do3 + 2] = normals[so + 2];
+    colors[do3] = colors[so] * 0.94;
+    colors[do3 + 1] = colors[so + 1] * 0.94;
+    colors[do3 + 2] = colors[so + 2] * 0.94;
+    lodColors[do3] = skirtLodColor.r;
+    lodColors[do3 + 1] = skirtLodColor.g;
+    lodColors[do3 + 2] = skirtLodColor.b;
+    const suo = srcIdx * 2;
+    const duo = dstIdx * 2;
+    uvs[duo] = uvs[suo];
+    uvs[duo + 1] = uvs[suo + 1];
+  };
+
+  // 3. Emit 4 border skirts reusing surface edge vertices at the top
+  const northBase = vertCount;
+  const southBase = northBase + gridW;
+  const westBase = southBase + gridW;
+  const eastBase = westBase + gridW;
+
+  for (let i = 0; i < gridW; i++) {
+    writeSkirtBottom(i, northBase + i);
+    writeSkirtBottom(segs * gridW + i, southBase + i);
+    writeSkirtBottom(i * gridW, westBase + i);
+    writeSkirtBottom(i * gridW + segs, eastBase + i);
+  }
+
   // North edge (z = 0, facing -Z)
   for (let gx = 0; gx < segs; gx++) {
-    const x0 = gx * step;
-    const x1 = x0 + step;
-    const i0 = gx;
-    const i1 = gx + 1;
-    const y0 = heights[i0];
-    const y1 = heights[i1];
-    const by0 = y0 - skirtDepth;
-    const by1 = y1 - skirtDepth;
-    const lakeF = (inLakeArr[i0] | inLakeArr[i1]) === 1;
-    const lakeWL = lakeF ? Math.max(lakeWaterArr[i0], lakeWaterArr[i1]) : null;
-    const shore = Math.max(shoreArr[i0], shoreArr[i1]);
-    emitTri(x0, y0, 0, x1, y1, 0, x1, by1, 0, lakeF, lakeWL, shore, true);
-    emitTri(x0, y0, 0, x1, by1, 0, x0, by0, 0, lakeF, lakeWL, shore, true);
+    const t0 = gx;
+    const t1 = gx + 1;
+    const b0 = northBase + gx;
+    const b1 = b0 + 1;
+    indices[iCursor++] = t0;
+    indices[iCursor++] = t1;
+    indices[iCursor++] = b1;
+    indices[iCursor++] = t0;
+    indices[iCursor++] = b1;
+    indices[iCursor++] = b0;
   }
   // South edge (z = CHUNK_SIZE, facing +Z)
   for (let gx = 0; gx < segs; gx++) {
-    const x0 = gx * step;
-    const x1 = x0 + step;
-    const i0 = segs * gridW + gx;
-    const i1 = i0 + 1;
-    const y0 = heights[i0];
-    const y1 = heights[i1];
-    const by0 = y0 - skirtDepth;
-    const by1 = y1 - skirtDepth;
-    const lakeF = (inLakeArr[i0] | inLakeArr[i1]) === 1;
-    const lakeWL = lakeF ? Math.max(lakeWaterArr[i0], lakeWaterArr[i1]) : null;
-    const shore = Math.max(shoreArr[i0], shoreArr[i1]);
-    emitTri(x0, y0, CHUNK_SIZE, x0, by0, CHUNK_SIZE, x1, by1, CHUNK_SIZE, lakeF, lakeWL, shore, true);
-    emitTri(x0, y0, CHUNK_SIZE, x1, by1, CHUNK_SIZE, x1, y1, CHUNK_SIZE, lakeF, lakeWL, shore, true);
+    const t0 = segs * gridW + gx;
+    const t1 = t0 + 1;
+    const b0 = southBase + gx;
+    const b1 = b0 + 1;
+    indices[iCursor++] = t0;
+    indices[iCursor++] = b0;
+    indices[iCursor++] = b1;
+    indices[iCursor++] = t0;
+    indices[iCursor++] = b1;
+    indices[iCursor++] = t1;
   }
   // West edge (x = 0, facing -X)
   for (let gz = 0; gz < segs; gz++) {
-    const z0 = gz * step;
-    const z1 = z0 + step;
-    const i0 = gz * gridW;
-    const i1 = (gz + 1) * gridW;
-    const y0 = heights[i0];
-    const y1 = heights[i1];
-    const by0 = y0 - skirtDepth;
-    const by1 = y1 - skirtDepth;
-    const lakeF = (inLakeArr[i0] | inLakeArr[i1]) === 1;
-    const lakeWL = lakeF ? Math.max(lakeWaterArr[i0], lakeWaterArr[i1]) : null;
-    const shore = Math.max(shoreArr[i0], shoreArr[i1]);
-    emitTri(0, y0, z0, 0, by0, z0, 0, by1, z1, lakeF, lakeWL, shore, true);
-    emitTri(0, y0, z0, 0, by1, z1, 0, y1, z1, lakeF, lakeWL, shore, true);
+    const t0 = gz * gridW;
+    const t1 = (gz + 1) * gridW;
+    const b0 = westBase + gz;
+    const b1 = b0 + 1;
+    indices[iCursor++] = t0;
+    indices[iCursor++] = b0;
+    indices[iCursor++] = b1;
+    indices[iCursor++] = t0;
+    indices[iCursor++] = b1;
+    indices[iCursor++] = t1;
   }
   // East edge (x = CHUNK_SIZE, facing +X)
   for (let gz = 0; gz < segs; gz++) {
-    const z0 = gz * step;
-    const z1 = z0 + step;
-    const i0 = gz * gridW + segs;
-    const i1 = (gz + 1) * gridW + segs;
-    const y0 = heights[i0];
-    const y1 = heights[i1];
-    const by0 = y0 - skirtDepth;
-    const by1 = y1 - skirtDepth;
-    const lakeF = (inLakeArr[i0] | inLakeArr[i1]) === 1;
-    const lakeWL = lakeF ? Math.max(lakeWaterArr[i0], lakeWaterArr[i1]) : null;
-    const shore = Math.max(shoreArr[i0], shoreArr[i1]);
-    emitTri(CHUNK_SIZE, y0, z0, CHUNK_SIZE, y1, z1, CHUNK_SIZE, by1, z1, lakeF, lakeWL, shore, true);
-    emitTri(CHUNK_SIZE, y0, z0, CHUNK_SIZE, by1, z1, CHUNK_SIZE, by0, z0, lakeF, lakeWL, shore, true);
+    const t0 = gz * gridW + segs;
+    const t1 = (gz + 1) * gridW + segs;
+    const b0 = eastBase + gz;
+    const b1 = b0 + 1;
+    indices[iCursor++] = t0;
+    indices[iCursor++] = t1;
+    indices[iCursor++] = b1;
+    indices[iCursor++] = t0;
+    indices[iCursor++] = b1;
+    indices[iCursor++] = b0;
   }
 
   // Water meshes: ocean at SEA_LEVEL + inland lakes at each basin's fixed waterLevel
@@ -317,14 +361,12 @@ export function buildChunkPayload(req: ChunkBuildRequest): ChunkBuildResult {
     normals,
     colors,
     lodColors,
+    uvs,
+    indices,
     minY,
     maxY,
     waterMeshes,
   };
-}
-
-function vyOf(cyp: number, ay: number): number {
-  return cyp - ay;
 }
 
 function buildWaterPlaneForLevel(

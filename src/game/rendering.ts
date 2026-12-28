@@ -129,6 +129,109 @@ function createGradientSkyDome(
   return mesh;
 }
 
+/**
+ * Generates lightweight, perfectly tileable 256×256 procedural terrain micro-detail textures
+ * (soft grass/soil grain albedo tint + subtle turf/rock bump) using deterministic integer noise.
+ */
+function createTerrainDetailTextures(maxAnisotropy: number): {
+  detailMap: THREE.CanvasTexture;
+  bumpMap: THREE.CanvasTexture;
+} {
+  const size = 256;
+
+  // Deterministic tileable value noise helper (period p divides size cleanly)
+  const tileHash = (ix: number, iy: number, p: number, seed: number): number => {
+    const wx = ((ix % p) + p) % p;
+    const wy = ((iy % p) + p) % p;
+    let h = (wx * 374761393 + wy * 668265263 + seed * 1442695041) | 0;
+    h = ((h ^ (h >>> 13)) * 1274126177) | 0;
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+  };
+
+  const smoothTileNoise = (u: number, v: number, period: number, seed: number): number => {
+    const x = u * period;
+    const y = v * period;
+    const x0 = Math.floor(x);
+    const y0 = Math.floor(y);
+    const fx = x - x0;
+    const fy = y - y0;
+    const sx = fx * fx * (3 - 2 * fx);
+    const sy = fy * fy * (3 - 2 * fy);
+    const n00 = tileHash(x0, y0, period, seed);
+    const n10 = tileHash(x0 + 1, y0, period, seed);
+    const n01 = tileHash(x0, y0 + 1, period, seed);
+    const n11 = tileHash(x0 + 1, y0 + 1, period, seed);
+    const nx0 = n00 + (n10 - n00) * sx;
+    const nx1 = n01 + (n11 - n01) * sx;
+    return nx0 + (nx1 - nx0) * sy;
+  };
+
+  const albedoCanvas = document.createElement('canvas');
+  albedoCanvas.width = size;
+  albedoCanvas.height = size;
+  const aCtx = albedoCanvas.getContext('2d');
+
+  const bumpCanvas = document.createElement('canvas');
+  bumpCanvas.width = size;
+  bumpCanvas.height = size;
+  const bCtx = bumpCanvas.getContext('2d');
+
+  if (aCtx && bCtx) {
+    const aImg = aCtx.createImageData(size, size);
+    const bImg = bCtx.createImageData(size, size);
+    const aData = aImg.data;
+    const bData = bImg.data;
+
+    for (let y = 0; y < size; y++) {
+      const v = y / size;
+      for (let x = 0; x < size; x++) {
+        const u = x / size;
+        // Seamless multi-octave organic meadow/soil grain
+        const n1 = smoothTileNoise(u, v, 8, 11);
+        const n2 = smoothTileNoise(u, v, 16, 29);
+        const n3 = smoothTileNoise(u, v, 32, 53);
+        const n4 = smoothTileNoise(u, v, 64, 97);
+        const fbm = n1 * 0.42 + n2 * 0.28 + n3 * 0.19 + n4 * 0.11;
+
+        // Soft neutral multiplier (0.87..1.00) so smooth vertex colors stay dominant while close ground reads richly
+        const lum = Math.round(224 + fbm * 31);
+        const warmShift = Math.round((n2 - 0.5) * 6);
+        const idx = (y * size + x) * 4;
+
+        aData[idx] = Math.min(255, Math.max(0, lum + warmShift));
+        aData[idx + 1] = Math.min(255, Math.max(0, lum + (n3 > 0.62 ? 2 : 0)));
+        aData[idx + 2] = Math.min(255, Math.max(0, lum - warmShift));
+        aData[idx + 3] = 255;
+
+        // Gentle bump height map
+        const bumpVal = Math.round(fbm * 255);
+        bData[idx] = bumpVal;
+        bData[idx + 1] = bumpVal;
+        bData[idx + 2] = bumpVal;
+        bData[idx + 3] = 255;
+      }
+    }
+
+    aCtx.putImageData(aImg, 0, 0);
+    bCtx.putImageData(bImg, 0, 0);
+  }
+
+  const aniso = Math.max(1, Math.min(4, maxAnisotropy));
+
+  const detailMap = new THREE.CanvasTexture(albedoCanvas);
+  detailMap.wrapS = THREE.RepeatWrapping;
+  detailMap.wrapT = THREE.RepeatWrapping;
+  detailMap.colorSpace = THREE.SRGBColorSpace;
+  detailMap.anisotropy = aniso;
+
+  const bumpMap = new THREE.CanvasTexture(bumpCanvas);
+  bumpMap.wrapS = THREE.RepeatWrapping;
+  bumpMap.wrapT = THREE.RepeatWrapping;
+  bumpMap.anisotropy = aniso;
+
+  return { detailMap, bumpMap };
+}
+
 export function createRenderRig(container: HTMLElement): RenderRig {
   const isSoftwareGl = detectSoftwareGl();
   const isMobile = detectMobileDevice();
@@ -191,7 +294,7 @@ export function createRenderRig(container: HTMLElement): RenderRig {
   const hemiLight = new THREE.HemisphereLight('#7fb6e6', '#3d4a3a', 0.46);
   scene.add(hemiLight);
 
-  // Subtle cool opposing rim fill for low-poly facet clarity
+  // Subtle cool opposing rim fill to keep distant hill silhouettes sculpted
   const fillLight = new THREE.DirectionalLight('#8cbce8', 0.16);
   fillLight.position.set(-0.62, 0.34, -0.7).normalize().multiplyScalar(150);
   scene.add(fillLight);
@@ -199,11 +302,15 @@ export function createRenderRig(container: HTMLElement): RenderRig {
   const skyMesh = createGradientSkyDome(sunDir, fogColor);
   scene.add(skyMesh);
 
-  // Crisp flat-shaded vertex-color material (zero milky specular wash)
+  // Smooth vertex-colored terrain material with subtle seamless procedural grain & micro-bump
+  const { detailMap, bumpMap } = createTerrainDetailTextures(renderer.capabilities.getMaxAnisotropy());
   const terrainMaterial = new THREE.MeshStandardMaterial({
     vertexColors: true,
-    flatShading: true,
-    roughness: 0.94,
+    flatShading: false,
+    map: detailMap,
+    bumpMap,
+    bumpScale: 0.18,
+    roughness: 0.93,
     metalness: 0.0,
     side: THREE.FrontSide,
   });
@@ -244,6 +351,8 @@ export function createRenderRig(container: HTMLElement): RenderRig {
   };
 
   const dispose = (): void => {
+    detailMap.dispose();
+    bumpMap.dispose();
     terrainMaterial.dispose();
     skyMesh.geometry.dispose();
     if (skyMesh.material instanceof THREE.Material) {

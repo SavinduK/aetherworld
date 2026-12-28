@@ -47,27 +47,29 @@ export function sampleBaseTerrain(
   const landMask = smoothstep(-0.04, 0.14, continent);
   const valleyFlat = smoothstep(-0.15, 0.48, meadowNoise) * landMask;
 
-  // 3. Hills and valleys: fractal noise (~0.004)
-  const hillsRaw = fbm2D(x * 0.004, z * 0.004, sHills, 4, 2.05, 0.5);
-  const hillAmp = (16.5 - valleyFlat * 10.5) * smoothstep(-0.18, 0.18, continent);
+  // 3. Hills and valleys: smooth rolling fractal noise (~0.0036)
+  const hillsRaw = fbm2D(x * 0.0036, z * 0.0036, sHills, 4, 2.0, 0.48);
+  const hillAmp = (17.5 - valleyFlat * 11.0) * smoothstep(-0.18, 0.18, continent);
   const hills = hillsRaw * hillAmp;
 
-  // 4. Mountains: ridged noise (~0.0015), limited by a separate low-frequency mask, peaks up to 220 m
+  // 4. Mountains: blend broad smooth alpine domes with gentle ridged crests (peaks up to ~215 m)
   const mtnMaskNoise = fbm2D(wx * 0.00058 + 7.4, wz * 0.00058 - 4.2, sMtnMask, 3, 2.0, 0.5);
   // Keep mountains well inland from coastlines and suppress them in flat meadow valleys
   const inlandGate = smoothstep(0.06, 0.28, continent);
   const mountainMask = smoothstep(0.08, 0.56, mtnMaskNoise) * inlandGate * (1.0 - valleyFlat * 0.65);
 
-  const ridged = ridged2D(x * 0.0015, z * 0.0015, sMtn, 4, 2.15, 0.52);
-  // Shape curve produces sweeping alpine bases with dramatic jagged crests peaking near 220 m
-  const mtnShape = Math.pow(ridged, 1.38);
-  const mountains = mtnShape * mountainMask * 195.0;
+  const broadDome = fbm2D(x * 0.00125 + 19.3, z * 0.00125 - 11.7, sMtn + 73, 4, 1.98, 0.48) * 0.5 + 0.5;
+  const ridged = ridged2D(x * 0.00135, z * 0.00135, sMtn, 4, 1.98, 0.46);
+  // Gentle shaping gives majestic flowing mountain silhouettes without razor-sharp sawtooth spikes
+  const softRidge = Math.pow(ridged, 1.15);
+  const mtnShape = broadDome * 0.54 + softRidge * 0.52;
+  const mountains = Math.pow(mtnShape, 1.24) * mountainMask * 190.0;
 
-  // 5. Small-amplitude crisp surface detail (~0.03) + fine facet micro-relief (~0.065)
-  const detailRaw = fbm2D(x * 0.03, z * 0.03, sDetail, 2, 2.0, 0.5);
-  const microRaw = simplex2D(x * 0.068 + 11.4, z * 0.068 - 5.2, sDetail + 41);
-  const detailAmp = 0.62 + mountainMask * 1.48;
-  const microAmp = (0.18 + mountainMask * 0.24) * smoothstep(-0.1, 0.15, continent);
+  // 5. Gentle low-alias surface undulation (~0.018) so close hills stay organic without Nyquist spikes
+  const detailRaw = fbm2D(x * 0.018, z * 0.018, sDetail, 2, 1.95, 0.45);
+  const microRaw = simplex2D(x * 0.009 + 11.4, z * 0.009 - 5.2, sDetail + 41);
+  const detailAmp = 0.28 + mountainMask * 0.58;
+  const microAmp = (0.45 + mountainMask * 0.65) * smoothstep(-0.1, 0.15, continent);
   const detail = detailRaw * detailAmp + microRaw * microAmp;
 
   let height = baseHeight + hills + mountains + detail;

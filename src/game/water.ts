@@ -256,6 +256,8 @@ export function createChunkMeshGroupFromPayload(
   geo.setAttribute('position', new THREE.BufferAttribute(payload.positions, 3));
   geo.setAttribute('normal', new THREE.BufferAttribute(payload.normals, 3));
   geo.setAttribute('color', new THREE.BufferAttribute(useLodColors ? payload.lodColors : payload.colors, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(payload.uvs, 2));
+  geo.setIndex(new THREE.BufferAttribute(payload.indices, 1));
   geo.userData = {
     biomeColors: payload.colors,
     lodColors: payload.lodColors,
@@ -291,20 +293,18 @@ export function createChunkMeshGroupFromPayload(
   }
   group.add(waterGroup);
 
-  const terrainTris = payload.positions.length / 9;
+  const terrainTris = payload.indices.length / 3;
   return { group, terrainMesh, waterGroup, triangles: Math.round(terrainTris + waterTris) };
 }
 
 export function pickLodForDistance(distChunks: number, isMobile = false): LodLevel {
   if (isMobile) {
-    if (distChunks <= 1) return 1; // 2m vertex spacing (smooth 60 FPS on mobile)
-    if (distChunks === 2) return 2; // 4m vertex spacing
-    if (distChunks === 3) return 3; // 8m vertex spacing
-    return 4; // 16m vertex spacing
+    if (distChunks <= 1) return 1; // 2m smooth spacing near player
+    if (distChunks <= 3) return 2; // 4m smooth hills & midground mountains
+    return 3; // 8m distant horizon (indexed verts stay ~4× lighter than old non-indexed build)
   }
   if (distChunks === 0) return 0; // 1m vertex spacing right under the player
   if (distChunks === 1) return 1; // 2m vertex spacing
-  if (distChunks === 2) return 2; // 4m vertex spacing
-  if (distChunks <= 4) return 3; // 8m vertex spacing
-  return 4; // 16m vertex spacing
+  if (distChunks <= 3) return 2; // 4m vertex spacing
+  return 3; // 8m vertex spacing
 }

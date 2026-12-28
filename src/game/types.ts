@@ -66,6 +66,8 @@ export interface ChunkBuildResult {
   normals: Float32Array;
   colors: Float32Array;
   lodColors: Float32Array;
+  uvs: Float32Array;
+  indices: Uint16Array;
   minY: number;
   maxY: number;
   waterMeshes: WaterMeshPayload[];

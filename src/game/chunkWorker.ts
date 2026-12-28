@@ -8,6 +8,8 @@ self.onmessage = (event: MessageEvent<ChunkBuildRequest>) => {
     result.normals.buffer as ArrayBuffer,
     result.colors.buffer as ArrayBuffer,
     result.lodColors.buffer as ArrayBuffer,
+    result.uvs.buffer as ArrayBuffer,
+    result.indices.buffer as ArrayBuffer,
   ];
   for (let i = 0; i < result.waterMeshes.length; i++) {
     const wm = result.waterMeshes[i];
