@@ -25,34 +25,11 @@ export function HudOverlay({ hud, muted, onToggleMute, onPause }: HudOverlayProp
         />
       </div>
 
-      {/* Top row: tiny Pause/Mute on left, Life & Mana bars cleanly anchored top-right */}
+      {/* Top row: Life & Mana bars cleanly anchored top-left (no numbers), Mute/Pause top-right */}
       <div className="flex items-start justify-between gap-4">
-        <div className="pointer-events-auto flex items-center gap-2">
-          <button
-            type="button"
-            onClick={onPause}
-            aria-label="Pause game"
-            title="Pause"
-            className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-md border border-[#f5d080]/22 bg-[#14212a]/76 text-[#f4f7f8] transition-colors hover:bg-[#1e313e]/92 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
-          >
-            <Pause className="h-4 w-4" />
-          </button>
-
-          <button
-            type="button"
-            onClick={onToggleMute}
-            aria-label={muted ? 'Unmute audio' : 'Mute audio'}
-            title={muted ? 'Unmute audio' : 'Mute audio'}
-            className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-md border border-[#f5d080]/22 bg-[#14212a]/76 text-[#f4f7f8] transition-colors hover:bg-[#1e313e]/92 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
-          >
-            {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
-          </button>
-        </div>
-
-        {/* Top-right Life & Mana status bars (matte rgba surface, zero backdrop-filter) */}
-        <div className="flex w-[196px] flex-col gap-2 rounded-lg border border-[#f5d080]/28 bg-[#132029]/80 px-3.5 py-2.5 shadow-[0_6px_18px_rgba(8,14,20,0.34)] md:w-[228px]">
+        <div className="flex w-[168px] flex-col gap-2 rounded-lg border border-[#f5d080]/28 bg-[#132029]/80 px-3 py-2.5 shadow-[0_6px_18px_rgba(8,14,20,0.34)] md:w-[198px]">
           {/* Life Bar */}
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2.5" aria-label="Life">
             <svg
               width="16"
               height="16"
@@ -77,13 +54,10 @@ export function HudOverlay({ hud, muted, onToggleMute, onPause }: HudOverlayProp
                 }}
               />
             </div>
-            <span className="w-7 text-right font-mono text-[11px] font-medium text-[#fff1f2] tabular-nums">
-              {hud.life}
-            </span>
           </div>
 
           {/* Mana Bar */}
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2.5" aria-label="Mana">
             <svg
               width="16"
               height="16"
@@ -111,10 +85,29 @@ export function HudOverlay({ hud, muted, onToggleMute, onPause }: HudOverlayProp
                 }}
               />
             </div>
-            <span className="w-7 text-right font-mono text-[11px] font-medium text-[#e8f8ff] tabular-nums">
-              {hud.mana}
-            </span>
           </div>
+        </div>
+
+        <div className="pointer-events-auto flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onToggleMute}
+            aria-label={muted ? 'Unmute audio' : 'Mute audio'}
+            title={muted ? 'Unmute audio' : 'Mute audio'}
+            className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-md border border-[#f5d080]/22 bg-[#14212a]/76 text-[#f4f7f8] transition-colors hover:bg-[#1e313e]/92 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+          >
+            {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={onPause}
+            aria-label="Pause game"
+            title="Pause"
+            className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-md border border-[#f5d080]/22 bg-[#14212a]/76 text-[#f4f7f8] transition-colors hover:bg-[#1e313e]/92 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+          >
+            <Pause className="h-4 w-4" />
+          </button>
         </div>
       </div>
     </div>

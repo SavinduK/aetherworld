@@ -15,9 +15,9 @@ export interface HandRigParts {
 
 /**
  * First-person low-poly storybook wizard hands rig.
- * Displays ONLY the hands, forearms, and ornate wizard robe cuffs anchored to the camera.
- * Exposes `leftEquipSocket` and `rightEquipSocket` so a future inventory system can attach
- * staves, wands, crystals, or arcane shields directly to either hand.
+ * Dynamically frames both hands and gold-trimmed sleeves cleanly inside the lower-left
+ * and lower-right corners (compact silhouette occupying well under a quarter of the screen
+ * on both desktop and mobile viewports).
  */
 export class WizardHands {
   public readonly root: THREE.Group;
@@ -27,9 +27,7 @@ export class WizardHands {
   public readonly rightEquipSocket: THREE.Object3D;
 
   private readonly skinMat: THREE.MeshStandardMaterial;
-  private readonly sleeveMat: THREE.MeshStandardMaterial;
-  private readonly trimMat: THREE.MeshStandardMaterial;
-  private readonly linerMat: THREE.MeshStandardMaterial;
+  private readonly skinShadeMat: THREE.MeshStandardMaterial;
   private readonly geometries: THREE.BufferGeometry[] = [];
 
   private castBlend = 0;
@@ -45,28 +43,16 @@ export class WizardHands {
     this.root = new THREE.Group();
     this.root.name = 'WizardFirstPersonHands';
 
-    // Warm, crisp storybook materials with varied roughness/metalness contrast
+    // Crisp storybook low-poly hand materials with warm sunlit contrast
     this.skinMat = new THREE.MeshStandardMaterial({
-      color: '#e8b995',
-      roughness: 0.68,
-      metalness: 0.02,
+      color: '#e5b28b',
+      roughness: 0.72,
+      metalness: 0.0,
       flatShading: true,
     });
-    this.sleeveMat = new THREE.MeshStandardMaterial({
-      color: '#2e3f63',
-      roughness: 0.9,
-      metalness: 0.04,
-      flatShading: true,
-    });
-    this.trimMat = new THREE.MeshStandardMaterial({
-      color: '#e0b35a',
-      roughness: 0.34,
-      metalness: 0.72,
-      flatShading: true,
-    });
-    this.linerMat = new THREE.MeshStandardMaterial({
-      color: '#e6dcc8',
-      roughness: 0.85,
+    this.skinShadeMat = new THREE.MeshStandardMaterial({
+      color: '#d49d78',
+      roughness: 0.74,
       metalness: 0.0,
       flatShading: true,
     });
@@ -88,90 +74,66 @@ export class WizardHands {
 
   private buildHand(side: -1 | 1): HandRigParts {
     const handRoot = new THREE.Group();
-    handRoot.name = side === -1 ? 'LeftWizardArm' : 'RightWizardArm';
+    handRoot.name = side === -1 ? 'LeftWizardHand' : 'RightWizardHand';
 
-    // 1. Primary silhouette: flared indigo wizard robe sleeve extending from bottom edge
-    const sleeveGeo = this.trackGeo(new THREE.CylinderGeometry(0.068, 0.095, 0.34, 7, 1));
-    sleeveGeo.rotateX(Math.PI / 2);
-    const sleeveMesh = new THREE.Mesh(sleeveGeo, this.sleeveMat);
-    sleeveMesh.position.set(0, -0.01, 0.19);
-    sleeveMesh.castShadow = false;
-    sleeveMesh.receiveShadow = true;
-    handRoot.add(sleeveMesh);
-
-    // 2. Secondary read: antique gold embroidered cuff band
-    const cuffGeo = this.trackGeo(new THREE.CylinderGeometry(0.072, 0.075, 0.042, 7, 1));
-    cuffGeo.rotateX(Math.PI / 2);
-    const cuffMesh = new THREE.Mesh(cuffGeo, this.trimMat);
-    cuffMesh.position.set(0, -0.008, 0.032);
-    cuffMesh.receiveShadow = true;
-    handRoot.add(cuffMesh);
-
-    // 3. Accent detail: crisp cream linen inner cuff lining peeking out
-    const linerGeo = this.trackGeo(new THREE.CylinderGeometry(0.062, 0.066, 0.03, 7, 1));
-    linerGeo.rotateX(Math.PI / 2);
-    const linerMesh = new THREE.Mesh(linerGeo, this.linerMat);
-    linerMesh.position.set(0, -0.006, 0.018);
-    handRoot.add(linerMesh);
-
-    // Wrist & hand assembly
+    // Hands-only rig (no arms/sleeves) — wrist sits neatly at the root
     const wrist = new THREE.Group();
-    wrist.position.set(0, -0.004, 0.01);
+    wrist.position.set(0, 0, 0.045);
     handRoot.add(wrist);
 
-    // Tapered faceted wrist bone bridge
-    const wristGeo = this.trackGeo(new THREE.CylinderGeometry(0.036, 0.042, 0.075, 6, 1));
+    // Tapered faceted wrist bridge
+    const wristGeo = this.trackGeo(new THREE.CylinderGeometry(0.024, 0.029, 0.056, 6, 1));
     wristGeo.rotateX(Math.PI / 2);
-    const wristMesh = new THREE.Mesh(wristGeo, this.skinMat);
-    wristMesh.position.set(0, 0, -0.028);
+    const wristMesh = new THREE.Mesh(wristGeo, this.skinShadeMat);
+    wristMesh.position.set(0, 0, -0.022);
     wrist.add(wristMesh);
 
-    // Sculpted low-poly palm (slightly flattened box tapered with chamfered bevel illusion)
-    const palmGeo = this.trackGeo(new THREE.BoxGeometry(0.076, 0.036, 0.088));
+    // Sculpted compact low-poly palm
+    const palmGeo = this.trackGeo(new THREE.BoxGeometry(0.054, 0.024, 0.064));
     const palmMesh = new THREE.Mesh(palmGeo, this.skinMat);
-    palmMesh.position.set(0, 0.002, -0.088);
+    palmMesh.position.set(0, 0.002, -0.066);
     wrist.add(palmMesh);
 
-    // Gold arcane signet band orbiting subtly on the back of the wrist (glows when casting)
+    // Subtle slender arcane wrist ring (glows gently during cast pulses)
     const sigilMat = new THREE.MeshStandardMaterial({
       color: '#f2ca74',
-      emissive: '#38c8ff',
-      emissiveIntensity: 0.12,
-      roughness: 0.28,
-      metalness: 0.82,
+      emissive: '#47d4ff',
+      emissiveIntensity: 0.14,
+      roughness: 0.25,
+      metalness: 0.85,
       flatShading: true,
     });
-    const sigilGeo = this.trackGeo(new THREE.TorusGeometry(0.042, 0.0055, 5, 8));
+    const sigilGeo = this.trackGeo(new THREE.TorusGeometry(0.029, 0.0038, 5, 8));
     const sigilRing = new THREE.Mesh(sigilGeo, sigilMat);
-    sigilRing.position.set(0, 0.004, -0.032);
+    sigilRing.position.set(0, 0.003, -0.024);
     wrist.add(sigilRing);
 
-    // Articulated fingers (index, middle, ring, pinky)
+    // Four articulated tapered fingers
     const fingers: THREE.Group[] = [];
     const fingerSpecs = [
-      { x: -0.027 * side, len1: 0.044, len2: 0.034, w: 0.017, splay: 0.16 * -side }, // index (closest to inner side)
-      { x: -0.009 * side, len1: 0.050, len2: 0.038, w: 0.018, splay: 0.03 * -side }, // middle
-      { x: 0.010 * side, len1: 0.046, len2: 0.035, w: 0.017, splay: 0.09 * side },   // ring
-      { x: 0.028 * side, len1: 0.036, len2: 0.027, w: 0.015, splay: 0.20 * side },   // pinky
+      { x: -0.019 * side, len1: 0.032, len2: 0.024, w: 0.012, splay: 0.15 * -side },
+      { x: -0.006 * side, len1: 0.036, len2: 0.027, w: 0.013, splay: 0.03 * -side },
+      { x: 0.007 * side, len1: 0.034, len2: 0.025, w: 0.012, splay: 0.08 * side },
+      { x: 0.020 * side, len1: 0.026, len2: 0.020, w: 0.0105, splay: 0.18 * side },
     ];
 
     for (let i = 0; i < fingerSpecs.length; i++) {
       const spec = fingerSpecs[i];
       const fGroup = new THREE.Group();
-      fGroup.position.set(spec.x, 0.004, -0.128);
+      fGroup.position.set(spec.x, 0.003, -0.096);
       fGroup.rotation.y = spec.splay;
 
-      const seg1Geo = this.trackGeo(new THREE.BoxGeometry(spec.w, spec.w * 0.92, spec.len1));
+      const seg1Geo = this.trackGeo(new THREE.BoxGeometry(spec.w, spec.w * 0.9, spec.len1));
       const seg1 = new THREE.Mesh(seg1Geo, this.skinMat);
-      seg1.position.set(0, 0, -spec.len1 * 0.5);
+      seg1.position.set(0, 0, -spec.len1 * 0.48);
       fGroup.add(seg1);
 
       const knuckle = new THREE.Group();
-      knuckle.position.set(0, 0, -spec.len1 * 0.96);
-      knuckle.rotation.x = -0.34;
+      knuckle.position.set(0, 0, -spec.len1 * 0.94);
+      knuckle.rotation.x = -0.32;
 
-      const seg2Geo = this.trackGeo(new THREE.BoxGeometry(spec.w * 0.86, spec.w * 0.8, spec.len2));
-      const seg2 = new THREE.Mesh(seg2Geo, this.skinMat);
+      const seg2Geo = this.trackGeo(new THREE.BoxGeometry(spec.w * 0.85, spec.w * 0.8, spec.len2));
+      const seg2 = new THREE.Mesh(seg2Geo, this.skinShadeMat);
       seg2.position.set(0, 0, -spec.len2 * 0.48);
       knuckle.add(seg2);
 
@@ -180,33 +142,33 @@ export class WizardHands {
       fingers.push(fGroup);
     }
 
-    // Articulated thumb facing inward toward the focal point
+    // Articulated thumb facing inward
     const thumb = new THREE.Group();
-    thumb.position.set(-0.040 * side, -0.006, -0.072);
-    thumb.rotation.set(-0.18, 0.72 * side, -0.25 * side);
+    thumb.position.set(-0.029 * side, -0.004, -0.054);
+    thumb.rotation.set(-0.18, 0.68 * side, -0.22 * side);
 
-    const tSeg1Geo = this.trackGeo(new THREE.BoxGeometry(0.021, 0.019, 0.042));
+    const tSeg1Geo = this.trackGeo(new THREE.BoxGeometry(0.015, 0.013, 0.030));
     const tSeg1 = new THREE.Mesh(tSeg1Geo, this.skinMat);
-    tSeg1.position.set(0, 0, -0.02);
+    tSeg1.position.set(0, 0, -0.014);
     thumb.add(tSeg1);
 
-    const tTipGeo = this.trackGeo(new THREE.BoxGeometry(0.017, 0.016, 0.032));
-    const tTip = new THREE.Mesh(tTipGeo, this.skinMat);
-    tTip.position.set(0, 0.004, -0.05);
-    tTip.rotation.x = -0.28;
+    const tTipGeo = this.trackGeo(new THREE.BoxGeometry(0.012, 0.011, 0.022));
+    const tTip = new THREE.Mesh(tTipGeo, this.skinShadeMat);
+    tTip.position.set(0, 0.003, -0.036);
+    tTip.rotation.x = -0.26;
     thumb.add(tTip);
 
     wrist.add(thumb);
 
-    // Future inventory equip socket right inside the palm grip
+    // Future inventory equipment socket in palm grip
     const equipSocket = new THREE.Object3D();
     equipSocket.name = side === -1 ? 'LeftHandEquipSocket' : 'RightHandEquipSocket';
-    equipSocket.position.set(-0.01 * side, 0.024, -0.105);
+    equipSocket.position.set(-0.008 * side, 0.018, -0.075);
     wrist.add(equipSocket);
 
-    // Lightning arc emission anchor hovering right off the center of the open palm
+    // Lightning arc emission anchor hovering right off the fingertips/palm
     const palmOrigin = new THREE.Object3D();
-    palmOrigin.position.set(-0.018 * side, 0.028, -0.155);
+    palmOrigin.position.set(-0.012 * side, 0.018, -0.118);
     wrist.add(palmOrigin);
 
     return {
@@ -222,8 +184,8 @@ export class WizardHands {
   }
 
   public addLookInertia(deltaYaw: number, deltaPitch: number): void {
-    this.lookLagX = THREE.MathUtils.clamp(this.lookLagX + deltaYaw * 0.65, -0.055, 0.055);
-    this.lookLagY = THREE.MathUtils.clamp(this.lookLagY + deltaPitch * 0.65, -0.045, 0.045);
+    this.lookLagX = THREE.MathUtils.clamp(this.lookLagX + deltaYaw * 0.45, -0.032, 0.032);
+    this.lookLagY = THREE.MathUtils.clamp(this.lookLagY + deltaPitch * 0.45, -0.026, 0.026);
   }
 
   public getLeftPalmWorldPosition(out: THREE.Vector3): THREE.Vector3 {
@@ -239,92 +201,98 @@ export class WizardHands {
   public update(
     dt: number,
     elapsed: number,
+    camera: THREE.PerspectiveCamera,
     isMoving: boolean,
     sprinting: boolean,
     isCasting: boolean,
     inWater: boolean,
   ): void {
-    this.swayTime += dt * (isMoving ? (sprinting ? 11.2 : inWater ? 4.8 : 7.8) : 1.7);
+    this.swayTime += dt * (isMoving ? (sprinting ? 11.0 : inWater ? 4.8 : 7.6) : 1.6);
+    this.castBlend = THREE.MathUtils.damp(this.castBlend, isCasting ? 1 : 0, isCasting ? 20 : 12, dt);
+    this.lookLagX = THREE.MathUtils.damp(this.lookLagX, 0, 11, dt);
+    this.lookLagY = THREE.MathUtils.damp(this.lookLagY, 0, 11, dt);
 
-    // Smoothly damp casting pose transition
-    this.castBlend = THREE.MathUtils.damp(this.castBlend, isCasting ? 1 : 0, isCasting ? 14 : 9, dt);
-
-    // Damp look inertia back to neutral
-    this.lookLagX = THREE.MathUtils.damp(this.lookLagX, 0, 10, dt);
-    this.lookLagY = THREE.MathUtils.damp(this.lookLagY, 0, 10, dt);
-
-    const ampX = isMoving ? (sprinting ? 0.026 : 0.014) : 0.004;
-    const ampY = isMoving ? (sprinting ? 0.032 : 0.016) : 0.006;
+    const ampX = isMoving ? (sprinting ? 0.016 : 0.009) : 0.0025;
+    const ampY = isMoving ? (sprinting ? 0.02 : 0.011) : 0.0038;
     const targetBobX = Math.cos(this.swayTime * 0.5) * ampX;
     const targetBobY = Math.sin(this.swayTime) * ampY;
     this.bobX = THREE.MathUtils.damp(this.bobX, targetBobX, 12, dt);
     this.bobY = THREE.MathUtils.damp(this.bobY, targetBobY, 12, dt);
 
-    // Electric tremor when channeling lightning
-    const tremor = this.castBlend * 0.0085;
-    const tremX = Math.sin(elapsed * 58) * tremor;
-    const tremY = Math.cos(elapsed * 67) * tremor;
+    // Exact camera frustum half-extents at hand plane so wrist bases anchor firmly to the screen edges
+    const handDepth = 0.44;
+    const halfH = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)) * handDepth;
+    const halfW = halfH * camera.aspect;
 
-    this.applyHandPose(this.leftHand, -1, this.castBlend, elapsed, tremX, tremY);
-    this.applyHandPose(this.rightHand, 1, this.castBlend, elapsed, -tremX, tremY);
+    // Subtle crisp electric recoil tremor during 0.2 s pulse
+    const tremor = this.castBlend * 0.0045;
+    const tremX = Math.sin(elapsed * 64) * tremor;
+    const tremY = Math.cos(elapsed * 73) * tremor;
+
+    this.applyHandPose(this.leftHand, -1, halfW, halfH, handDepth, this.castBlend, elapsed, tremX, tremY);
+    this.applyHandPose(this.rightHand, 1, halfW, halfH, handDepth, this.castBlend, elapsed, -tremX, tremY);
   }
 
   private applyHandPose(
     hand: HandRigParts,
     side: -1 | 1,
+    halfW: number,
+    halfH: number,
+    depth: number,
     c: number,
     elapsed: number,
     tremX: number,
     tremY: number,
   ): void {
-    // Resting wizard hand posture -> Raised forward channeling pose framing the focal arc
-    const baseX = side * 0.34;
-    const baseY = -0.27;
-    const baseZ = -0.50;
+    // Larger natural first-person hands anchored directly at the bottom-outer corners (never floating mid-air)
+    const handScale = THREE.MathUtils.clamp(halfW / (halfH * 0.85), 1.08, 1.65);
+    hand.root.scale.setScalar(handScale);
 
-    const castX = side * 0.28;
-    const castY = -0.15;
-    const castZ = -0.59;
+    // Keep the wrist base permanently pinned to the bottom-outer corner during both idle & casting
+    const anchorX = side * (halfW * 0.85);
+    const anchorY = -halfH * 0.90;
+    const anchorZ = -depth;
 
-    const breathe = Math.sin(elapsed * 1.9 + side * 0.7) * 0.005 * (1 - c * 0.6);
+    const breathe = Math.sin(elapsed * 1.85 + side * 0.7) * 0.0025 * (1 - c * 0.5);
+    // Tiny constrained bob clamped downward/outward so the cut wrist never exposes inside the frame
+    const safeBobY = Math.min(0, this.bobY * 0.55) + breathe;
+    const safeLookY = Math.min(0.006, this.lookLagY * 0.3);
 
     hand.root.position.set(
-      THREE.MathUtils.lerp(baseX, castX, c) + this.bobX + this.lookLagX * 0.5 + tremX,
-      THREE.MathUtils.lerp(baseY, castY, c) + this.bobY + breathe + this.lookLagY * 0.5 + tremY,
-      THREE.MathUtils.lerp(baseZ, castZ, c),
+      anchorX + this.bobX * 0.5 + this.lookLagX * 0.35 + tremX,
+      anchorY + safeBobY + safeLookY + tremY,
+      anchorZ,
     );
 
-    // Rotate palms subtly inward toward the center convergence point while casting
+    // Animate the attack through wrist pitch/yaw/roll rather than translating away from the edge
     hand.root.rotation.set(
-      THREE.MathUtils.lerp(-0.18, 0.04, c) + this.lookLagY * 0.8,
-      THREE.MathUtils.lerp(side * 0.16, side * 0.34, c) + this.lookLagX * 0.9,
-      THREE.MathUtils.lerp(side * -0.16, side * -1.18, c),
+      THREE.MathUtils.lerp(0.16, 0.34, c) + this.lookLagY * 0.65,
+      THREE.MathUtils.lerp(side * 0.34, side * 0.48, c) + this.lookLagX * 0.7,
+      THREE.MathUtils.lerp(side * -0.26, side * -0.78, c),
     );
 
-    // Relaxed natural curl -> wide open energized spread while channeling lightning
+    // Slightly curled relaxed fingers -> poised open casting spread
     for (let i = 0; i < hand.fingers.length; i++) {
       const f = hand.fingers[i];
-      const restCurl = -0.42 - i * 0.08;
-      const castSpread = 0.08 + Math.sin(elapsed * 22 + i * 1.4 + side) * 0.06;
+      const restCurl = -0.34 - i * 0.06;
+      const castSpread = 0.08 + Math.sin(elapsed * 30 + i * 1.3 + side) * 0.04;
       f.rotation.x = THREE.MathUtils.lerp(restCurl, castSpread, c);
     }
-    hand.thumb.rotation.x = THREE.MathUtils.lerp(-0.22, 0.16, c);
+    hand.thumb.rotation.x = THREE.MathUtils.lerp(-0.18, 0.14, c);
 
-    // Wrist arcane ring pulses brightly with cyan lightning energy while channeling
+    // Subtle crisp cyan pulse on the gold signet ring when casting
     hand.sigilMat.emissiveIntensity = THREE.MathUtils.lerp(
-      0.16 + Math.sin(elapsed * 2.4) * 0.06,
-      2.1 + Math.sin(elapsed * 32) * 0.45,
+      0.12 + Math.sin(elapsed * 2.2) * 0.04,
+      1.6 + Math.sin(elapsed * 42) * 0.3,
       c,
     );
-    hand.sigilRing.rotation.z = elapsed * (0.4 + c * 4.5) * side;
+    hand.sigilRing.rotation.z = elapsed * (0.35 + c * 3.8) * side;
   }
 
   public dispose(): void {
     for (const g of this.geometries) g.dispose();
     this.skinMat.dispose();
-    this.sleeveMat.dispose();
-    this.trimMat.dispose();
-    this.linerMat.dispose();
+    this.skinShadeMat.dispose();
     this.leftHand.sigilMat.dispose();
     this.rightHand.sigilMat.dispose();
   }

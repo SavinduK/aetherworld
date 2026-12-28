@@ -63,10 +63,12 @@ export function sampleBaseTerrain(
   const mtnShape = Math.pow(ridged, 1.38);
   const mountains = mtnShape * mountainMask * 195.0;
 
-  // 5. Small-amplitude crisp surface detail (~0.03)
+  // 5. Small-amplitude crisp surface detail (~0.03) + fine facet micro-relief (~0.065)
   const detailRaw = fbm2D(x * 0.03, z * 0.03, sDetail, 2, 2.0, 0.5);
-  const detailAmp = 0.6 + mountainMask * 1.45;
-  const detail = detailRaw * detailAmp;
+  const microRaw = simplex2D(x * 0.068 + 11.4, z * 0.068 - 5.2, sDetail + 41);
+  const detailAmp = 0.62 + mountainMask * 1.48;
+  const microAmp = (0.18 + mountainMask * 0.24) * smoothstep(-0.1, 0.15, continent);
+  const detail = detailRaw * detailAmp + microRaw * microAmp;
 
   let height = baseHeight + hills + mountains + detail;
 

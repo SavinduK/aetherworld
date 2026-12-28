@@ -107,27 +107,28 @@ export function sampleBiomes(
   };
 }
 
-// Storybook palette constants (sRGB normalized 0..1 — warm, crisp, natural, low-poly storybook feel)
-const COL_FOREST_RICH: RgbColor = { r: 0.31, g: 0.56, b: 0.25 };
-const COL_FOREST_MEADOW: RgbColor = { r: 0.43, g: 0.66, b: 0.28 };
-const COL_FOREST_DEEP: RgbColor = { r: 0.22, g: 0.44, b: 0.23 };
-const COL_FOREST_SOIL: RgbColor = { r: 0.54, g: 0.42, b: 0.28 };
+// Rich sunlit storybook palette constants (sRGB normalized 0..1 — calibrated for ACES + low fill)
+const COL_FOREST_RICH: RgbColor = { r: 0.24, g: 0.49, b: 0.20 };
+const COL_FOREST_MEADOW: RgbColor = { r: 0.36, g: 0.60, b: 0.23 };
+const COL_FOREST_DEEP: RgbColor = { r: 0.16, g: 0.37, b: 0.17 };
+const COL_FOREST_SOIL: RgbColor = { r: 0.47, g: 0.35, b: 0.22 };
+const COL_FOREST_SOIL_DARK: RgbColor = { r: 0.34, g: 0.24, b: 0.15 };
 
-const COL_DESERT_SAND: RgbColor = { r: 0.90, g: 0.77, b: 0.46 };
-const COL_DESERT_WARM: RgbColor = { r: 0.84, g: 0.66, b: 0.36 };
-const COL_DESERT_TERRA: RgbColor = { r: 0.74, g: 0.42, b: 0.28 };
+const COL_DESERT_SAND: RgbColor = { r: 0.88, g: 0.72, b: 0.40 };
+const COL_DESERT_WARM: RgbColor = { r: 0.80, g: 0.60, b: 0.30 };
+const COL_DESERT_TERRA: RgbColor = { r: 0.68, g: 0.36, b: 0.23 };
 
-const COL_MTN_GRASS: RgbColor = { r: 0.42, g: 0.56, b: 0.30 };
-const COL_MTN_ROCK: RgbColor = { r: 0.55, g: 0.53, b: 0.49 };
-const COL_MTN_ROCK_WARM: RgbColor = { r: 0.63, g: 0.58, b: 0.52 };
+const COL_MTN_GRASS: RgbColor = { r: 0.35, g: 0.50, b: 0.24 };
+const COL_MTN_ROCK: RgbColor = { r: 0.49, g: 0.47, b: 0.43 };
+const COL_MTN_ROCK_WARM: RgbColor = { r: 0.58, g: 0.52, b: 0.45 };
 
-const COL_SNOW_BRIGHT: RgbColor = { r: 0.95, g: 0.97, b: 0.99 };
-const COL_SNOW_SHADOW: RgbColor = { r: 0.74, g: 0.83, b: 0.93 };
+const COL_SNOW_BRIGHT: RgbColor = { r: 0.94, g: 0.96, b: 0.99 };
+const COL_SNOW_SHADOW: RgbColor = { r: 0.66, g: 0.77, b: 0.90 };
 
-const COL_BEACH_DRY: RgbColor = { r: 0.92, g: 0.84, b: 0.60 };
-const COL_BEACH_WET: RgbColor = { r: 0.74, g: 0.63, b: 0.41 };
-const COL_SEABED: RgbColor = { r: 0.48, g: 0.62, b: 0.58 };
-const COL_LAKEBED: RgbColor = { r: 0.56, g: 0.60, b: 0.48 };
+const COL_BEACH_DRY: RgbColor = { r: 0.90, g: 0.80, b: 0.53 };
+const COL_BEACH_WET: RgbColor = { r: 0.68, g: 0.56, b: 0.35 };
+const COL_SEABED: RgbColor = { r: 0.36, g: 0.52, b: 0.48 };
+const COL_LAKEBED: RgbColor = { r: 0.44, g: 0.49, b: 0.38 };
 
 function mixCol(a: RgbColor, b: RgbColor, t: number, out: RgbColor): void {
   out.r = a.r + (b.r - a.r) * t;
@@ -138,7 +139,7 @@ function mixCol(a: RgbColor, b: RgbColor, t: number, out: RgbColor): void {
 /**
  * Compute linear RGB vertex color for a single flat-shaded terrain facet.
  * Uses global centroid (cx, cz) and facet normal so shades vary subtly and crisply
- * between facets with zero seam artifacts and zero large textures.
+ * between facets with organic soil patches, zero seam artifacts, and zero large textures.
  */
 export function computeFacetColor(
   cx: number,
@@ -156,40 +157,50 @@ export function computeFacetColor(
   const slope = clamp01(1 - ny);
   const weights = sampleBiomes(cx, cz, cy, slope, seedHash);
 
-  const patchNoise = simplex2D(cx * 0.022, cz * 0.022, mix32(seedHash ^ 0x13579bdf)) * 0.5 + 0.5;
-  const rockNoise = simplex2D(cx * 0.036, cz * 0.036, mix32(seedHash ^ 0x2468ace0)) * 0.5 + 0.5;
+  // Broad organic patches + finer close-up soil/moss mottling for small near-player triangles
+  const patchNoise = simplex2D(cx * 0.019, cz * 0.019, mix32(seedHash ^ 0x13579bdf)) * 0.5 + 0.5;
+  const fineMottle = simplex2D(cx * 0.072, cz * 0.072, mix32(seedHash ^ 0x5f3759df)) * 0.5 + 0.5;
+  const soilCluster = simplex2D(cx * 0.031 + 17.3, cz * 0.031 - 9.1, mix32(seedHash ^ 0x3c6ef372)) * 0.5 + 0.5;
+  const rockNoise = simplex2D(cx * 0.038, cz * 0.038, mix32(seedHash ^ 0x2468ace0)) * 0.5 + 0.5;
 
-  // Forest: rich greens with warm soil patches
+  // Forest: deep lush emerald & mossy meadow greens with distinct warm earth/soil patches
   const forestCol: RgbColor = { r: 0, g: 0, b: 0 };
-  mixCol(COL_FOREST_DEEP, COL_FOREST_RICH, smoothstep(0.15, 0.72, weights.moisture), forestCol);
-  mixCol(forestCol, COL_FOREST_MEADOW, smoothstep(0.45, 0.85, patchNoise) * 0.68, forestCol);
-  const soilPatch = Math.max(
-    smoothstep(0.17, 0.34, slope) * 0.75,
-    smoothstep(0.76, 0.94, 1.0 - patchNoise) * (1.0 - weights.moisture * 0.45) * 0.65,
-  );
-  mixCol(forestCol, COL_FOREST_SOIL, clamp01(soilPatch), forestCol);
+  mixCol(COL_FOREST_DEEP, COL_FOREST_RICH, smoothstep(0.14, 0.72, weights.moisture), forestCol);
+  mixCol(forestCol, COL_FOREST_MEADOW, smoothstep(0.42, 0.84, patchNoise * 0.75 + fineMottle * 0.25) * 0.72, forestCol);
 
-  // Desert: golden sand with terracotta rock on slopes/ridges
+  const soilTone: RgbColor = { r: 0, g: 0, b: 0 };
+  mixCol(COL_FOREST_SOIL_DARK, COL_FOREST_SOIL, smoothstep(0.25, 0.82, fineMottle), soilTone);
+
+  const soilPatch = Math.max(
+    smoothstep(0.15, 0.31, slope) * 0.86,
+    smoothstep(0.68, 0.86, soilCluster * 0.78 + fineMottle * 0.22) * (1.0 - weights.moisture * 0.35) * 0.82,
+    smoothstep(0.78, 0.94, 1.0 - patchNoise) * 0.65,
+  );
+  mixCol(forestCol, soilTone, clamp01(soilPatch), forestCol);
+
+  // Desert: golden sand with warm dune shifts and terracotta rock on slopes/ridges
   const desertCol: RgbColor = { r: 0, g: 0, b: 0 };
-  mixCol(COL_DESERT_SAND, COL_DESERT_WARM, smoothstep(0.28, 0.78, patchNoise), desertCol);
+  mixCol(COL_DESERT_SAND, COL_DESERT_WARM, smoothstep(0.24, 0.78, patchNoise * 0.7 + fineMottle * 0.3), desertCol);
   const terraMask = Math.max(
-    smoothstep(0.14, 0.34, slope),
-    smoothstep(0.70, 0.92, rockNoise) * 0.55,
+    smoothstep(0.14, 0.32, slope),
+    smoothstep(0.68, 0.90, rockNoise) * 0.62,
   );
   mixCol(desertCol, COL_DESERT_TERRA, clamp01(terraMask), desertCol);
 
-  // Mountain: grass low down, warm grey rock on slopes
+  // Mountain: olive grass & soil low down, warm granite/limestone rock on slopes
   const mtnCol: RgbColor = { r: 0, g: 0, b: 0 };
   const rockBase: RgbColor = { r: 0, g: 0, b: 0 };
-  mixCol(COL_MTN_ROCK, COL_MTN_ROCK_WARM, smoothstep(0.25, 0.8, rockNoise), rockBase);
-  const rockFactor = clamp01(Math.max(smoothstep(0.13, 0.29, slope), smoothstep(66, 98, cy)));
-  mixCol(COL_MTN_GRASS, rockBase, rockFactor, mtnCol);
+  mixCol(COL_MTN_ROCK, COL_MTN_ROCK_WARM, smoothstep(0.22, 0.78, rockNoise * 0.7 + fineMottle * 0.3), rockBase);
+  const lowGround: RgbColor = { r: 0, g: 0, b: 0 };
+  mixCol(COL_MTN_GRASS, COL_FOREST_SOIL, smoothstep(0.60, 0.86, soilCluster) * 0.55, lowGround);
+  const rockFactor = clamp01(Math.max(smoothstep(0.12, 0.27, slope), smoothstep(64, 96, cy)));
+  mixCol(lowGround, rockBase, rockFactor, mtnCol);
 
-  // Snow: soft sunlit white with cool blue shadow tint on north/shaded/steep facets
+  // Snow: soft sunlit ivory-white with cool periwinkle-blue shadow tint on shaded/steep facets
   const snowCol: RgbColor = { r: 0, g: 0, b: 0 };
-  // Approximate sun facing from warm southeast sun direction (0.58, 0.68, 0.45)
-  const shadeBias = clamp01(0.5 - (nx * 0.58 + ny * 0.45 + nz * 0.45) * 0.48 + slope * 0.45);
-  mixCol(COL_SNOW_BRIGHT, COL_SNOW_SHADOW, shadeBias * 0.72, snowCol);
+  // Aligned to warm golden afternoon sun direction (0.62, 0.56, 0.54)
+  const shadeBias = clamp01(0.5 - (nx * 0.62 + ny * 0.38 + nz * 0.54) * 0.52 + slope * 0.45);
+  mixCol(COL_SNOW_BRIGHT, COL_SNOW_SHADOW, shadeBias * 0.78, snowCol);
 
   // Weighted biome blend
   out.r = forestCol.r * weights.forest + desertCol.r * weights.desert + mtnCol.r * weights.mountain + snowCol.r * weights.snow;
@@ -221,14 +232,14 @@ export function computeFacetColor(
     mixCol(out, COL_BEACH_DRY, rimSand, out);
   }
 
-  // Subtle deterministic per-facet variation so adjacent low-poly triangles read crisply
+  // Crisp subtle per-facet luminance & hue wobble so small triangles read richly
   const facetHash = hashFloat2D(cx, cz, mix32(seedHash ^ 0x99887766));
-  const jitter = 0.945 + facetHash * 0.11; // +-5.5% brightness wobble
-  out.r = clamp01(out.r * jitter);
-  out.g = clamp01(out.g * (jitter + (facetHash - 0.5) * 0.018));
-  out.b = clamp01(out.b * (jitter - (facetHash - 0.5) * 0.012));
+  const jitter = 0.935 + facetHash * 0.13 + (fineMottle - 0.5) * 0.055;
+  out.r = clamp01(out.r * (jitter + (facetHash - 0.5) * 0.022));
+  out.g = clamp01(out.g * (jitter + (facetHash - 0.5) * 0.016));
+  out.b = clamp01(out.b * (jitter - (facetHash - 0.5) * 0.018));
 
-  // Convert sRGB palette colors to linear working space for ACESFilmicToneMapping + PBR lighting
+  // Convert sRGB palette colors to linear working space for ACESFilmicToneMapping + correct sRGB output
   out.r = srgbToLinear(out.r);
   out.g = srgbToLinear(out.g);
   out.b = srgbToLinear(out.b);
@@ -243,19 +254,20 @@ function srgbToLinear(c: number): number {
 /** Fast sRGB hex color for 2D debug map rendering. */
 export function biomeDebugRgb(biome: BiomeId): [number, number, number] {
   switch (biome) {
-    case 'forest': return [76, 148, 68];
-    case 'desert': return [226, 189, 108];
-    case 'mountain': return [142, 136, 126];
+    case 'forest': return [64, 134, 56];
+    case 'desert': return [220, 178, 94];
+    case 'mountain': return [132, 126, 116];
     case 'snow': return [236, 244, 252];
   }
 }
 
-/** LOD debug color (linear RGB) for visualizing 2 / 4 / 8 / 16 m spacing rings. */
+/** LOD debug color (linear RGB) for visualizing 1 / 2 / 4 / 8 / 16 m spacing rings. */
 export function getLodLinearColor(lod: number): RgbColor {
   switch (lod) {
-    case 0: return { r: 0.06, g: 0.45, b: 0.18 }; // 2m Emerald
-    case 1: return { r: 0.06, g: 0.36, b: 0.65 }; // 4m Sky
-    case 2: return { r: 0.72, g: 0.38, b: 0.05 }; // 8m Amber
+    case 0: return { r: 0.05, g: 0.55, b: 0.30 }; // 1m Bright Mint
+    case 1: return { r: 0.06, g: 0.45, b: 0.18 }; // 2m Emerald
+    case 2: return { r: 0.06, g: 0.36, b: 0.65 }; // 4m Sky
+    case 3: return { r: 0.72, g: 0.38, b: 0.05 }; // 8m Amber
     default: return { r: 0.62, g: 0.12, b: 0.22 }; // 16m Rose
   }
 }

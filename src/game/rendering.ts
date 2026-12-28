@@ -12,6 +12,7 @@ export interface RenderRig {
   skyMesh: THREE.Mesh;
   terrainMaterial: THREE.MeshStandardMaterial;
   isSoftwareGl: boolean;
+  isMobile: boolean;
   updateSunFollow: (localX: number, localY: number, localZ: number) => void;
   updateFogForRadius: (loadRadiusChunks: number) => { near: number; far: number };
   resize: (width: number, height: number) => void;
@@ -38,17 +39,27 @@ function detectSoftwareGl(): boolean {
 }
 
 /**
- * Creates a crisp storybook gradient sky dome with soft glowing sun disc and warm horizon haze.
- * Moves with the camera so the sky is infinitely distant under floating origin shifts.
+ * Detects coarse-pointer mobile devices to tighten shadow distance/resolution
+ * and near-ring LOD count for sustained 60 FPS on mobile GPUs.
+ */
+function detectMobileDevice(): boolean {
+  if (typeof window === 'undefined') return false;
+  const coarse = window.matchMedia?.('(pointer: coarse)').matches ?? false;
+  const smallScreen = Math.min(window.innerWidth, window.innerHeight) < 600;
+  return coarse || smallScreen;
+}
+
+/**
+ * Crisp storybook gradient sky dome with glowing sun disc and warm distant horizon haze.
  */
 function createGradientSkyDome(
   sunDir: THREE.Vector3,
   horizonColor: THREE.Color,
 ): THREE.Mesh {
-  const zenithColor = new THREE.Color('#4a86c8');
-  const midSkyColor = new THREE.Color('#8bc0ea');
-  const sunGlowColor = new THREE.Color('#fff0c4');
-  const groundFadeColor = new THREE.Color('#d9e7ec');
+  const zenithColor = new THREE.Color('#3b79c2');
+  const midSkyColor = new THREE.Color('#7db8e8');
+  const sunGlowColor = new THREE.Color('#fff0c8');
+  const groundFadeColor = new THREE.Color('#c9dce8');
 
   const mat = new THREE.ShaderMaterial({
     uniforms: {
@@ -81,28 +92,27 @@ function createGradientSkyDome(
         vec3 dir = normalize(vWorldDir);
         float y = dir.y;
 
-        // Smooth storybook sky gradient from warm hazy horizon to cerulean zenith
         vec3 sky;
         if (y >= 0.0) {
-          float tMid = smoothstep(0.0, 0.28, y);
-          float tTop = smoothstep(0.22, 0.82, y);
+          float tMid = smoothstep(0.0, 0.25, y);
+          float tTop = smoothstep(0.20, 0.78, y);
           sky = mix(uHorizon, uMidSky, tMid);
           sky = mix(sky, uZenith, tTop);
         } else {
-          sky = mix(uHorizon, uGround, smoothstep(0.0, -0.35, y));
+          sky = mix(uHorizon, uGround, smoothstep(0.0, -0.32, y));
         }
 
-        // Warm sun halo & soft crisp disc
+        // Crisp sun glow and soft disc
         float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
-        float hazeGlow = pow(sunDot, 5.5) * 0.28 * (1.0 - smoothstep(0.0, 0.7, max(y, 0.0)) * 0.35);
-        float halo = pow(sunDot, 42.0) * 0.48;
-        float disc = smoothstep(0.9984, 0.9993, sunDot) * 1.15;
+        float hazeGlow = pow(sunDot, 6.0) * 0.22 * (1.0 - smoothstep(0.0, 0.65, max(y, 0.0)) * 0.4);
+        float halo = pow(sunDot, 52.0) * 0.42;
+        float disc = smoothstep(0.9985, 0.9993, sunDot) * 1.1;
 
         sky += uSunColor * (hazeGlow + halo + disc);
 
-        // Very subtle warm horizon mist band
-        float horizonBand = exp(-abs(y) * 14.0) * 0.16;
-        sky = mix(sky, vec3(0.98, 0.95, 0.88), horizonBand * (0.4 + 0.6 * sunDot));
+        // Clean subtle distant horizon band
+        float horizonBand = exp(-abs(y) * 18.0) * 0.14;
+        sky = mix(sky, vec3(0.96, 0.94, 0.88), horizonBand * (0.35 + 0.65 * sunDot));
 
         gl_FragColor = vec4(sky, 1.0);
       }
@@ -121,6 +131,7 @@ function createGradientSkyDome(
 
 export function createRenderRig(container: HTMLElement): RenderRig {
   const isSoftwareGl = detectSoftwareGl();
+  const isMobile = detectMobileDevice();
   const width = Math.max(1, container.clientWidth);
   const height = Math.max(1, container.clientHeight);
 
@@ -132,72 +143,73 @@ export function createRenderRig(container: HTMLElement): RenderRig {
   renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.04;
+  renderer.toneMappingExposure = 1.0;
   renderer.shadowMap.enabled = !isSoftwareGl;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   container.appendChild(renderer.domElement);
 
   const scene = new THREE.Scene();
-  const fogColor = new THREE.Color('#dcecf2');
+  const fogColor = new THREE.Color('#cce2f0');
   scene.background = fogColor.clone();
-  scene.fog = new THREE.Fog(fogColor.clone(), 240, 740);
+  // Distant-only fog — zero pale haze on nearby or midground ground
+  scene.fog = new THREE.Fog(fogColor.clone(), 460, 880);
 
-  // Studio/sky environment reflection map for subtle PBR fill on slopes and facets
+  // Low-intensity studio environment strictly so metallic gold cuffs catch glint without washing out terrain
   const pmrem = new THREE.PMREMGenerator(renderer);
   const envTex = pmrem.fromScene(new RoomEnvironment(), 0.06).texture;
   scene.environment = envTex;
-  scene.environmentIntensity = 0.28;
+  scene.environmentIntensity = 0.08;
   pmrem.dispose();
 
-  const camera = new THREE.PerspectiveCamera(62, width / height, 0.08, 5000);
+  const camera = new THREE.PerspectiveCamera(62, width / height, 0.06, 5000);
   scene.add(camera);
 
-  // Warm afternoon sun direction (matches snow facet shading bias in biomes.ts)
-  const sunDir = new THREE.Vector3(0.58, 0.68, 0.45).normalize();
+  // Warm golden afternoon sun (aligned with snow shadow bias in biomes.ts)
+  const sunDir = new THREE.Vector3(0.62, 0.56, 0.54).normalize();
 
-  // Warm directional sun casting tight soft shadows near the player
-  const sunLight = new THREE.DirectionalLight('#fff1d4', 2.15);
+  const sunLight = new THREE.DirectionalLight('#ffebc4', 2.65);
   sunLight.position.copy(sunDir).multiplyScalar(220);
   sunLight.castShadow = !isSoftwareGl;
-  sunLight.shadow.mapSize.set(2048, 2048);
-  sunLight.shadow.camera.near = 20;
-  sunLight.shadow.camera.far = 520;
-  const shadowHalf = 115;
+
+  // Tighter shadows on mobile to keep sustained 60 FPS
+  const shadowMapSize = isMobile ? 1024 : 2048;
+  const shadowHalf = isMobile ? 58 : 96;
+  sunLight.shadow.mapSize.set(shadowMapSize, shadowMapSize);
+  sunLight.shadow.camera.near = 25;
+  sunLight.shadow.camera.far = 480;
   sunLight.shadow.camera.left = -shadowHalf;
   sunLight.shadow.camera.right = shadowHalf;
   sunLight.shadow.camera.top = shadowHalf;
   sunLight.shadow.camera.bottom = -shadowHalf;
-  sunLight.shadow.bias = -0.00045;
-  sunLight.shadow.normalBias = 0.14;
-  sunLight.shadow.radius = 2.6;
+  sunLight.shadow.bias = -0.0004;
+  sunLight.shadow.normalBias = 0.12;
+  sunLight.shadow.radius = isMobile ? 1.8 : 2.5;
   scene.add(sunLight);
   scene.add(sunLight.target);
 
-  // Cool sky fill balanced against warm earthy ground bounce
-  const hemiLight = new THREE.HemisphereLight('#a9d2f5', '#6e7b63', 0.92);
+  // Weaker cool sky fill balanced against deeper earthy bounce so shadows stay rich & sculpted
+  const hemiLight = new THREE.HemisphereLight('#7fb6e6', '#3d4a3a', 0.46);
   scene.add(hemiLight);
 
-  // Gentle cool rim directional fill opposite sun to give shaded facets storybook clarity
-  const fillLight = new THREE.DirectionalLight('#b4d4f2', 0.42);
-  fillLight.position.set(-0.6, 0.35, -0.7).normalize().multiplyScalar(150);
+  // Subtle cool opposing rim fill for low-poly facet clarity
+  const fillLight = new THREE.DirectionalLight('#8cbce8', 0.16);
+  fillLight.position.set(-0.62, 0.34, -0.7).normalize().multiplyScalar(150);
   scene.add(fillLight);
 
-  // Gradient sky dome matching fog horizon
   const skyMesh = createGradientSkyDome(sunDir, fogColor);
   scene.add(skyMesh);
 
-  // Single shared flat-shaded vertex-color material for all terrain chunks
+  // Crisp flat-shaded vertex-color material (zero milky specular wash)
   const terrainMaterial = new THREE.MeshStandardMaterial({
     vertexColors: true,
     flatShading: true,
-    roughness: 0.92,
-    metalness: 0.02,
+    roughness: 0.94,
+    metalness: 0.0,
     side: THREE.FrontSide,
   });
 
   const updateSunFollow = (localX: number, localY: number, localZ: number): void => {
-    // Snap shadow frustum center to 4 m world texel steps to prevent shimmering shadow edges
-    const snap = 4;
+    const snap = isMobile ? 4 : 2;
     const sx = Math.floor(localX / snap) * snap;
     const sz = Math.floor(localZ / snap) * snap;
     const sy = Math.floor(localY / snap) * snap;
@@ -212,8 +224,9 @@ export function createRenderRig(container: HTMLElement): RenderRig {
 
   const updateFogForRadius = (loadRadiusChunks: number): { near: number; far: number } => {
     const worldRadius = loadRadiusChunks * 128;
-    const near = Math.max(150, worldRadius * 0.38);
-    const far = Math.max(380, worldRadius * 0.96);
+    // Start fog well beyond midpoint so nearby and midground terrain stay vivid & haze-free
+    const near = Math.max(400, worldRadius * 0.64);
+    const far = Math.max(760, worldRadius * 1.16);
     if (scene.fog instanceof THREE.Fog) {
       scene.fog.near = near;
       scene.fog.far = far;
@@ -254,6 +267,7 @@ export function createRenderRig(container: HTMLElement): RenderRig {
     skyMesh,
     terrainMaterial,
     isSoftwareGl,
+    isMobile,
     updateSunFollow,
     updateFogForRadius,
     resize,

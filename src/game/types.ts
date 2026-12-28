@@ -5,9 +5,9 @@ export const MIN_LOAD_RADIUS = 3;
 export const MAX_LOAD_RADIUS = 9;
 export const DEFAULT_SEED = 'embervale-742';
 
-/** LOD vertex spacings in metres (2, 4, 8, 16). */
-export const LOD_SPACINGS = [2, 4, 8, 16] as const;
-export type LodLevel = 0 | 1 | 2 | 3;
+/** LOD vertex spacings in metres (1, 2, 4, 8, 16). */
+export const LOD_SPACINGS = [1, 2, 4, 8, 16] as const;
+export type LodLevel = 0 | 1 | 2 | 3 | 4;
 
 export type BiomeId = 'forest' | 'desert' | 'mountain' | 'snow';
 export type DebugMapMode = 'biome' | 'temperature' | 'moisture';

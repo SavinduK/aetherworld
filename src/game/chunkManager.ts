@@ -59,6 +59,7 @@ export class ChunkManager {
 
   private seedHash: number;
   private loadRadius = DEFAULT_LOAD_RADIUS;
+  private readonly isMobile: boolean;
   private nextJobId = 1;
   private lastCenterCx = Number.NaN;
   private lastCenterCz = Number.NaN;
@@ -74,12 +75,14 @@ export class ChunkManager {
     waterMaterials: WaterMaterialSet,
     seedHash: number,
     loadRadius = DEFAULT_LOAD_RADIUS,
+    isMobile = false,
   ) {
     this.scene = scene;
     this.terrainMaterial = terrainMaterial;
     this.waterMaterials = waterMaterials;
     this.seedHash = seedHash;
     this.loadRadius = loadRadius;
+    this.isMobile = isMobile;
 
     const hw = typeof navigator !== 'undefined' ? (navigator.hardwareConcurrency || 4) : 4;
     const workerCount = Math.max(2, Math.min(4, hw - 1));
@@ -119,8 +122,8 @@ export class ChunkManager {
     return this.queue.length + this.busyWorkers.size;
   }
 
-  public getLodCounts(): [number, number, number, number] {
-    const counts: [number, number, number, number] = [0, 0, 0, 0];
+  public getLodCounts(): [number, number, number, number, number] {
+    const counts: [number, number, number, number, number] = [0, 0, 0, 0, 0];
     for (const chunk of this.loaded.values()) {
       counts[chunk.lod]++;
     }
@@ -223,7 +226,7 @@ export class ChunkManager {
         const cx = centerCx + dx;
         const cz = centerCz + dz;
         const key = chunkKey(cx, cz);
-        const desiredLod = pickLodForDistance(cheb);
+        const desiredLod = pickLodForDistance(cheb, this.isMobile);
 
         const existing = this.loaded.get(key);
         if (existing && existing.lod === desiredLod) continue;

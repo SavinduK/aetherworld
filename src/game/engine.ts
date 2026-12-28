@@ -24,6 +24,7 @@ const MANA_DRAIN_PER_SEC = 24;
 const MANA_REGEN_PER_SEC = 18;
 const MANA_REGEN_DELAY = 0.45;
 const MANA_RECOVER_THRESHOLD = 12;
+const CAST_PULSE_INTERVAL = 0.24; // spaced ~0.2 s pulses while held so bolts stay crisp
 
 export interface EngineCallbacks {
   onHudUpdate: (state: GameHudState) => void;
@@ -55,6 +56,7 @@ export class TerrainEngine {
   private manaRegenCooldown = 0;
   private manaExhausted = false;
   private isCasting = false;
+  private pulseCooldown = 0;
 
   private spawnX = 0;
   private spawnZ = 0;
@@ -71,6 +73,7 @@ export class TerrainEngine {
   private readonly _leftPalm = new THREE.Vector3();
   private readonly _rightPalm = new THREE.Vector3();
   private readonly _camForward = new THREE.Vector3();
+  private readonly _camUp = new THREE.Vector3();
   private readonly _targetPt = new THREE.Vector3();
 
   private readonly resizeObserver: ResizeObserver;
@@ -100,6 +103,7 @@ export class TerrainEngine {
       this.waterMaterials,
       this.seedHash,
       this.loadRadius,
+      this.rig.isMobile,
     );
 
     // Mount first-person wizard hands directly onto the camera
@@ -107,7 +111,7 @@ export class TerrainEngine {
     this.wizardHands.root.visible = false;
     this.rig.camera.add(this.wizardHands.root);
 
-    // Mount expanding dual-hand lightning spell in world scene
+    // Mount thin 0.2 s dual-hand lightning spell in world scene
     this.lightning = new LightningAttack(this.rig.scene);
 
     this.audio = new TerrainAudio();
@@ -234,6 +238,7 @@ export class TerrainEngine {
     this.manaExhausted = false;
     this.manaRegenCooldown = 0;
     this.isCasting = false;
+    this.pulseCooldown = 0;
     this.rebaseToWorld(this.spawnX, this.spawnZ);
     this.player.teleport(this.spawnX, this.spawnZ, this.seedHash, -0.35, -0.04);
     this.chunkManager.update(this.player.globalX, this.player.globalZ);
@@ -303,13 +308,21 @@ export class TerrainEngine {
     this.rig.updateSunFollow(lookX, lookY, lookZ);
   }
 
-  private updateManaAndCasting(dt: number): void {
+  private updateManaAndCasting(dt: number): boolean {
     const wantsCast = this.mode === 'playing' && this.player.wantsCast;
+    let shouldTriggerPulse = false;
+
+    this.pulseCooldown = Math.max(0, this.pulseCooldown - dt);
 
     if (wantsCast && !this.manaExhausted && this.mana > 0.1) {
       this.isCasting = true;
       this.mana = Math.max(0, this.mana - MANA_DRAIN_PER_SEC * dt);
       this.manaRegenCooldown = MANA_REGEN_DELAY;
+
+      if (this.pulseCooldown <= 0) {
+        shouldTriggerPulse = true;
+        this.pulseCooldown = CAST_PULSE_INTERVAL;
+      }
 
       if (this.mana <= 0) {
         this.manaExhausted = true;
@@ -328,33 +341,37 @@ export class TerrainEngine {
       }
     }
 
-    this.audio.setLightningActive(this.isCasting, this.elapsed);
+    this.audio.setLightningActive(this.lightning.isPulseVisible || this.isCasting, this.elapsed);
+    return shouldTriggerPulse;
   }
 
   private computeLightningTarget(out: THREE.Vector3): THREE.Vector3 {
     const cam = this.rig.camera;
     cam.getWorldDirection(this._camForward);
+    this._camUp.set(0, 1, 0).applyQuaternion(cam.quaternion);
 
-    // Default convergence point 6.8 m ahead, clamped softly if striking nearby ground
-    const maxDist = 6.8;
-    const stepCount = 12;
+    // Aim slightly beneath eye-center so lightning arcs frame the lower sightline & never block the crosshair
+    const maxDist = 6.2;
+    const stepCount = 10;
     const ox = this.chunkManager.originX;
     const oz = this.chunkManager.originZ;
 
     let hitDist = maxDist;
     for (let i = 2; i <= stepCount; i++) {
       const d = (i / stepCount) * maxDist;
-      const lx = cam.position.x + this._camForward.x * d;
-      const ly = cam.position.y + this._camForward.y * d;
-      const lz = cam.position.z + this._camForward.z * d;
+      const lx = cam.position.x + this._camForward.x * d + this._camUp.x * (-0.34);
+      const ly = cam.position.y + this._camForward.y * d + this._camUp.y * (-0.34);
+      const lz = cam.position.z + this._camForward.z * d + this._camUp.z * (-0.34);
       const gY = sampleTerrainFull(lx + ox, lz + oz, this.seedHash).height;
-      if (ly <= gY + 0.18) {
+      if (ly <= gY + 0.16) {
         hitDist = d;
         break;
       }
     }
 
-    out.copy(cam.position).addScaledVector(this._camForward, hitDist);
+    out.copy(cam.position)
+      .addScaledVector(this._camForward, hitDist)
+      .addScaledVector(this._camUp, -0.34);
     return out;
   }
 
@@ -364,7 +381,7 @@ export class TerrainEngine {
       maxLife: MAX_LIFE,
       mana: Math.round(this.mana),
       maxMana: MAX_MANA,
-      isCasting: this.isCasting,
+      isCasting: this.isCasting || this.lightning.isPulseVisible,
       manaExhausted: this.manaExhausted,
       sprinting: this.player.sprinting,
       inWater: this.player.inWater,
@@ -407,14 +424,14 @@ export class TerrainEngine {
 
     if (this.mode === 'title') {
       this.updateTitleCamera(dt);
-      this.lightning.update(dt, this.elapsed, false, this.rig.camera, this._leftPalm, this._rightPalm, this._targetPt);
+      this.lightning.update(dt, this.elapsed, this.rig.camera, this._leftPalm, this._rightPalm, this._targetPt);
     } else if (this.mode === 'playing') {
-      this.updateManaAndCasting(dt);
+      const shouldPulse = this.updateManaAndCasting(dt);
 
-      // Subtle tactile camera tremble while channeling lightning
-      const shakeAmp = this.isCasting ? 0.016 : 0;
-      const shakeX = Math.sin(this.elapsed * 54) * shakeAmp;
-      const shakeY = Math.cos(this.elapsed * 63) * shakeAmp;
+      // Subtle light camera kick only during active 0.2 s pulse
+      const shakeAmp = this.lightning.isPulseVisible ? 0.008 : 0;
+      const shakeX = Math.sin(this.elapsed * 58) * shakeAmp;
+      const shakeY = Math.cos(this.elapsed * 67) * shakeAmp;
 
       this.player.update(
         dt,
@@ -428,27 +445,31 @@ export class TerrainEngine {
       this.checkFloatingOrigin();
       this.chunkManager.update(this.player.globalX, this.player.globalZ);
 
-      // Update first-person wizard hands with movement & cast inertia
+      // Aspect-aware lower-corner wizard hands
       this.wizardHands.addLookInertia(this.player.lastLookDeltaYaw, this.player.lastLookDeltaPitch);
       this.wizardHands.update(
         dt,
         this.elapsed,
+        this.rig.camera,
         this.player.isMoving,
         this.player.sprinting,
-        this.isCasting,
+        this.isCasting || this.lightning.isPulseVisible,
         this.player.inWater,
       );
 
-      // Sync world transforms BEFORE reading palm world positions so lightning arcs stay locked tight
+      // Sync world transforms BEFORE reading palm world positions so lightning stays locked tight
       this.rig.camera.updateMatrixWorld(true);
       this.wizardHands.getLeftPalmWorldPosition(this._leftPalm);
       this.wizardHands.getRightPalmWorldPosition(this._rightPalm);
       this.computeLightningTarget(this._targetPt);
 
+      if (shouldPulse) {
+        this.lightning.triggerPulse(this._leftPalm, this._rightPalm, this._targetPt);
+      }
+
       this.lightning.update(
         dt,
         this.elapsed,
-        this.isCasting,
         this.rig.camera,
         this._leftPalm,
         this._rightPalm,
@@ -459,8 +480,7 @@ export class TerrainEngine {
       const lz = this.player.globalZ - this.chunkManager.originZ;
       this.rig.updateSunFollow(lx, this.player.globalY, lz);
     } else {
-      // Paused: fade out any lingering arcs smoothly
-      this.lightning.update(dt, this.elapsed, false, this.rig.camera, this._leftPalm, this._rightPalm, this._targetPt);
+      this.lightning.update(dt, this.elapsed, this.rig.camera, this._leftPalm, this._rightPalm, this._targetPt);
     }
 
     this.rig.skyMesh.position.set(
@@ -486,7 +506,6 @@ export class TerrainEngine {
 
     this.rig.renderer.render(this.rig.scene, this.rig.camera);
 
-    // Smooth ~15Hz HUD updates for crisp Life/Mana bar motion without stalling main loop
     this.hudTimer += dt;
     if (this.hudTimer >= 0.065) {
       this.hudTimer = 0;

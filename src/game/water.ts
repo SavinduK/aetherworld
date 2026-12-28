@@ -265,7 +265,7 @@ export function createChunkMeshGroupFromPayload(
 
   const terrainMesh = new THREE.Mesh(geo, terrainMaterial);
   terrainMesh.receiveShadow = true;
-  terrainMesh.castShadow = payload.lod <= 1; // Only near high-detail chunks cast shadows for speed
+  terrainMesh.castShadow = payload.lod <= 2; // Cast soft shadows on near high-detail chunks
   terrainMesh.frustumCulled = true;
   group.add(terrainMesh);
 
@@ -295,9 +295,16 @@ export function createChunkMeshGroupFromPayload(
   return { group, terrainMesh, waterGroup, triangles: Math.round(terrainTris + waterTris) };
 }
 
-export function pickLodForDistance(distChunks: number): LodLevel {
-  if (distChunks <= 1) return 0; // 2m vertex spacing
-  if (distChunks === 2) return 1; // 4m vertex spacing
-  if (distChunks <= 4) return 2; // 8m vertex spacing
-  return 3; // 16m vertex spacing
+export function pickLodForDistance(distChunks: number, isMobile = false): LodLevel {
+  if (isMobile) {
+    if (distChunks <= 1) return 1; // 2m vertex spacing (smooth 60 FPS on mobile)
+    if (distChunks === 2) return 2; // 4m vertex spacing
+    if (distChunks === 3) return 3; // 8m vertex spacing
+    return 4; // 16m vertex spacing
+  }
+  if (distChunks === 0) return 0; // 1m vertex spacing right under the player
+  if (distChunks === 1) return 1; // 2m vertex spacing
+  if (distChunks === 2) return 2; // 4m vertex spacing
+  if (distChunks <= 4) return 3; // 8m vertex spacing
+  return 4; // 16m vertex spacing
 }
