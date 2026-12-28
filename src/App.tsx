@@ -16,6 +16,8 @@ const INITIAL_HUD: GameHudState = {
   sprinting: false,
   inWater: false,
   pointerLocked: false,
+  logToastSeq: 0,
+  logToastText: null,
 };
 
 export default function App() {
@@ -92,6 +94,10 @@ export default function App() {
     engineRef.current?.setTouchSprint(active);
   }, []);
 
+  const handleTouchJump = useCallback((active: boolean) => {
+    engineRef.current?.setTouchJump(active);
+  }, []);
+
   const handleTouchAction = useCallback((active: boolean) => {
     engineRef.current?.setTouchAction(active);
   }, []);
@@ -129,6 +135,7 @@ export default function App() {
             isCasting={hud.isCasting}
             onMoveChange={handleTouchMove}
             onSprintChange={handleTouchSprint}
+            onJumpChange={handleTouchJump}
             onActionChange={handleTouchAction}
           />
         </>

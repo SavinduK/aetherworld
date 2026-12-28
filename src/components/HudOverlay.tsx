@@ -25,6 +25,16 @@ export function HudOverlay({ hud, muted, onToggleMute, onPause }: HudOverlayProp
         />
       </div>
 
+      {/* Transient "+1 log" pickup notification (no inventory panel) */}
+      {hud.logToastText && (
+        <div
+          key={hud.logToastSeq}
+          className="pointer-events-none fixed bottom-24 left-1/2 -translate-x-1/2 rounded-md border border-[#f5d080]/55 bg-[#132029]/88 px-3.5 py-1.5 text-sm font-semibold tracking-wide text-[#ffe4a0] shadow-[0_4px_14px_rgba(8,14,20,0.42)]"
+        >
+          {hud.logToastText}
+        </div>
+      )}
+
       {/* Top row: Life & Mana bars cleanly anchored top-left (no numbers), Mute/Pause top-right */}
       <div className="flex items-start justify-between gap-4">
         <div className="flex w-[168px] flex-col gap-2 rounded-lg border border-[#f5d080]/28 bg-[#132029]/80 px-3 py-2.5 shadow-[0_6px_18px_rgba(8,14,20,0.34)] md:w-[198px]">

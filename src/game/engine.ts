@@ -13,10 +13,17 @@ import {
   DEFAULT_SEED,
   GameHudState,
   GameMode,
+  SolidCollider,
 } from './types';
 import { createHorizonOceanMesh, createWaterMaterials, WaterMaterialSet } from './water';
 import { VegetationRenderer } from './vegetation/renderer';
 import { WizardHands } from './wizardHands';
+import { Damageable, DamageEvent } from './interaction/damageable';
+import {
+  LightningHitResult,
+  RegisteredWorldTarget,
+  WorldInteractionSystem,
+} from './interaction/interactionSystem';
 
 const FLOATING_ORIGIN_THRESHOLD = 256;
 
@@ -43,6 +50,7 @@ export class TerrainEngine {
   private readonly horizonOcean: THREE.Mesh;
   private readonly chunkManager: ChunkManager;
   private readonly vegetation: VegetationRenderer;
+  private readonly interaction: WorldInteractionSystem;
   private readonly player: PlayerController;
   private readonly wizardHands: WizardHands;
   private readonly lightning: LightningAttack;
@@ -60,6 +68,9 @@ export class TerrainEngine {
   private manaExhausted = false;
   private isCasting = false;
   private pulseCooldown = 0;
+  private logToastSeq = 0;
+  private logToastText: string | null = null;
+  private logToastTimer = 0;
 
   private spawnX = 0;
   private spawnZ = 0;
@@ -82,6 +93,20 @@ export class TerrainEngine {
   private _biomeWDesert = 0;
   private _biomeWMountain = 0;
   private _biomeWSnow = 0;
+  private readonly _colliderPool: SolidCollider[] = [];
+  private readonly _rayHit: LightningHitResult = {
+    hit: false,
+    dist: 24,
+    hitX: 0,
+    hitY: 0,
+    hitZ: 0,
+    nx: 0,
+    ny: 1,
+    nz: 0,
+    targetKind: 'none',
+    plantId: -1,
+    fallenTrunkId: -1,
+  };
 
   private readonly resizeObserver: ResizeObserver;
   private readonly onContextLostHandler: (e: Event) => void;
@@ -121,6 +146,46 @@ export class TerrainEngine {
       this.rig.renderer.capabilities.getMaxAnisotropy(),
     );
 
+    this.audio = new TerrainAudio();
+    this.interaction = new WorldInteractionSystem(
+      this.rig.scene,
+      this.vegetation,
+      this.seedHash,
+      {
+        onLogCollect: () => {
+          this.logToastSeq++;
+          this.logToastText = '+1 log';
+          this.logToastTimer = 1.5;
+          this.audio.playLogPickup();
+          this.emitHud();
+        },
+        onWoodHit: (strength) => this.audio.playWoodHit(strength),
+        onTreeCrash: (strength) => this.audio.playTreeCrash(strength),
+      },
+    );
+
+    const selfEngine = this;
+    const playerDamageable: Damageable = {
+      id: 0,
+      kind: 'player',
+      maxHealth: MAX_LIFE,
+      get health() {
+        return selfEngine.life;
+      },
+      set health(v: number) {
+        selfEngine.life = Math.max(0, Math.min(MAX_LIFE, v));
+      },
+      get destroyed() {
+        return selfEngine.life <= 0;
+      },
+      takeDamage(event: DamageEvent): number {
+        const before = selfEngine.life;
+        selfEngine.takeDamage(event.amount);
+        return before - selfEngine.life;
+      },
+    };
+    this.interaction.setPlayerDamageable(playerDamageable);
+
     // Mount first-person wizard hands directly onto the camera
     this.wizardHands = new WizardHands();
     this.wizardHands.root.visible = false;
@@ -129,7 +194,6 @@ export class TerrainEngine {
     // Mount thin 0.2 s dual-hand lightning spell in world scene
     this.lightning = new LightningAttack(this.rig.scene);
 
-    this.audio = new TerrainAudio();
     this.player = new PlayerController();
     this.player.setCallbacks(
       (locked) => {
@@ -189,12 +253,25 @@ export class TerrainEngine {
     this.emitHud();
   }
 
+  /** Register a future animal/entity so falling trees and spells can damage it cleanly. */
+  public registerDamageable(target: RegisteredWorldTarget): void {
+    this.interaction.registerDamageable(target);
+  }
+
+  public unregisterDamageable(id: number): void {
+    this.interaction.unregisterDamageable(id);
+  }
+
   public setTouchMove(x: number, z: number): void {
     this.player.setTouchMove(x, z);
   }
 
   public setTouchSprint(active: boolean): void {
     this.player.setTouchSprint(active);
+  }
+
+  public setTouchJump(active: boolean): void {
+    this.player.setTouchJump(active);
   }
 
   public setTouchAction(active: boolean): void {
@@ -273,6 +350,7 @@ export class TerrainEngine {
 
     this.chunkManager.resetSeed(this.seedHash, originX, originZ);
     this.vegetation.resetSeed(this.seedHash);
+    this.interaction.resetSeed(this.seedHash);
     this.player.teleport(spawn.x, spawn.z, this.seedHash, -0.35, -0.06);
     this.chunkManager.update(this.player.globalX, this.player.globalZ);
 
@@ -402,6 +480,8 @@ export class TerrainEngine {
       sprinting: this.player.sprinting,
       inWater: this.player.inWater,
       pointerLocked: this.player.pointerLocked,
+      logToastSeq: this.logToastSeq,
+      logToastText: this.logToastText,
     });
   }
 
@@ -444,10 +524,25 @@ export class TerrainEngine {
     } else if (this.mode === 'playing') {
       const shouldPulse = this.updateManaAndCasting(dt);
 
-      // Subtle light camera kick only during active 0.2 s pulse
-      const shakeAmp = this.lightning.isPulseVisible ? 0.008 : 0;
+      // Subtle light camera kick during lightning pulse or falling-tree impact
+      const shakeAmp =
+        (this.lightning.isPulseVisible ? 0.008 : 0) + this.interaction.impactShake * 0.06;
       const shakeX = Math.sin(this.elapsed * 58) * shakeAmp;
       const shakeY = Math.cos(this.elapsed * 67) * shakeAmp;
+
+      let colliderCount = this.vegetation.getNearbyColliders(
+        this.player.globalX,
+        this.player.globalZ,
+        6.0,
+        this._colliderPool,
+      );
+      colliderCount = this.interaction.appendStumpColliders(
+        this.player.globalX,
+        this.player.globalZ,
+        6.0,
+        this._colliderPool,
+        colliderCount,
+      );
 
       this.player.update(
         dt,
@@ -457,6 +552,8 @@ export class TerrainEngine {
         this.chunkManager.originZ,
         shakeX,
         shakeY,
+        this._colliderPool,
+        colliderCount,
       );
       this.checkFloatingOrigin();
       this.chunkManager.update(this.player.globalX, this.player.globalZ);
@@ -473,14 +570,30 @@ export class TerrainEngine {
         this.player.inWater,
       );
 
-      // Sync world transforms BEFORE reading palm world positions so lightning stays locked tight
+      // Sync world transforms BEFORE reading palm positions & crosshair raycast
       this.rig.camera.updateMatrixWorld(true);
       this.wizardHands.getLeftPalmWorldPosition(this._leftPalm);
       this.wizardHands.getRightPalmWorldPosition(this._rightPalm);
-      this.computeLightningTarget(this._targetPt);
+
+      if (shouldPulse || this.lightning.isPulseVisible || this.isCasting) {
+        this.interaction.raycastCrosshair(
+          this.rig.camera,
+          this.chunkManager.originX,
+          this.chunkManager.originZ,
+          this._rayHit,
+        );
+        this._targetPt.set(
+          this._rayHit.hitX - this.chunkManager.originX,
+          this._rayHit.hitY,
+          this._rayHit.hitZ - this.chunkManager.originZ,
+        );
+      } else {
+        this.computeLightningTarget(this._targetPt);
+      }
 
       if (shouldPulse) {
         this.lightning.triggerPulse(this._leftPalm, this._rightPalm, this._targetPt);
+        this.interaction.applyLightningHit(this._rayHit, this.player.globalX, this.player.globalZ);
       }
 
       this.lightning.update(
@@ -523,6 +636,27 @@ export class TerrainEngine {
       this.chunkManager.originX,
       this.chunkManager.originZ,
     );
+
+    this.interaction.update(
+      dt,
+      this.elapsed,
+      this.rig.camera,
+      this.player.globalX,
+      this.player.globalY,
+      this.player.globalZ,
+      this.chunkManager.originX,
+      this.chunkManager.originZ,
+      this.mode === 'playing',
+    );
+
+    if (this.logToastTimer > 0) {
+      this.logToastTimer -= dt;
+      if (this.logToastTimer <= 0) {
+        this.logToastTimer = 0;
+        this.logToastText = null;
+        this.emitHud();
+      }
+    }
 
     this.audioTimer += dt;
     if (this.audioTimer >= 0.25) {
@@ -571,6 +705,7 @@ export class TerrainEngine {
     this.player.detach();
     this.lightning.dispose();
     this.wizardHands.dispose();
+    this.interaction.dispose();
     this.vegetation.dispose();
     this.chunkManager.dispose();
     this.horizonOcean.geometry.dispose();

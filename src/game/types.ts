@@ -113,5 +113,15 @@ export interface GameHudState {
   sprinting: boolean;
   inWater: boolean;
   pointerLocked: boolean;
+  logToastSeq: number;
+  logToastText: string | null;
 }
 
+export interface SolidCollider {
+  x: number;
+  z: number;
+  baseY: number;
+  height: number;
+  radius: number;
+  kind: 'tree' | 'rock' | 'cactus';
+}

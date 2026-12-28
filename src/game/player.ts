@@ -1,21 +1,94 @@
 import * as THREE from 'three';
-import { sampleTerrainFull } from './terrainMath';
-import { SEA_LEVEL } from './types';
+import { getLakesNearBounds } from './lakes';
+import { sampleBaseHeightOnly, sampleTerrainFull } from './terrainMath';
+import { LakeBasin, SEA_LEVEL, SolidCollider } from './types';
 
 export const EYE_HEIGHT = 1.7;
+export const PLAYER_RADIUS = 0.42;
+
 const WALK_SPEED = 8.4;
 const SPRINT_SPEED = 18.8;
 const SWIM_SPEED = 5.6;
-const JUMP_VELOCITY = 7.4;
-const GRAVITY = 19.8;
+const JUMP_VELOCITY = 7.9;
+const GRAVITY = 21.0;
+
+/** 45° slope limit: tan(45°) = 1.0, cos(45°) = √2 / 2. */
+const MAX_WALK_SLOPE_TAN = 1.0;
+const MAX_WALK_SLOPE_COS = Math.SQRT1_2;
+const SLOPE_PROBE_EPS = 0.75;
+
+const SLIDE_ACCEL_SCALE = 1.15;
+const SLIDE_MAX_SPEED = 14.5;
+const SLIDE_FRICTION = 3.2;
+const JUMP_BUFFER_SEC = 0.1;
+
+interface SlopeSample {
+  height: number;
+  waterLevel: number | null;
+  dhdx: number;
+  dhdz: number;
+  gradMag: number;
+  normalY: number;
+}
+
+/**
+ * Sample terrain height, water level, and local surface gradient/normal in one call
+ * using a precomputed chunk-local lake list.
+ */
+function sampleSlopePlane(
+  x: number,
+  z: number,
+  seedHash: number,
+  lakes: readonly LakeBasin[],
+  out: SlopeSample,
+): void {
+  const center = sampleTerrainFull(x, z, seedHash, lakes);
+  const hL = sampleTerrainFull(x - SLOPE_PROBE_EPS, z, seedHash, lakes).height;
+  const hR = sampleTerrainFull(x + SLOPE_PROBE_EPS, z, seedHash, lakes).height;
+  const hD = sampleTerrainFull(x, z - SLOPE_PROBE_EPS, seedHash, lakes).height;
+  const hU = sampleTerrainFull(x, z + SLOPE_PROBE_EPS, seedHash, lakes).height;
+
+  const dhdx = (hR - hL) / (2 * SLOPE_PROBE_EPS);
+  const dhdz = (hU - hD) / (2 * SLOPE_PROBE_EPS);
+  const gradMag = Math.hypot(dhdx, dhdz);
+  const normalY = 1 / Math.sqrt(gradMag * gradMag + 1);
+
+  out.height = center.height;
+  out.waterLevel = center.waterLevel;
+  out.dhdx = dhdx;
+  out.dhdz = dhdz;
+  out.gradMag = gradMag;
+  out.normalY = normalY;
+}
+
+/**
+ * Remove the uphill horizontal velocity component along a slope gradient so the
+ * player slides smoothly along steep cliff contours instead of sticking.
+ */
+function stripUphillComponent(
+  vx: number,
+  vz: number,
+  dhdx: number,
+  dhdz: number,
+  gradMag: number,
+): [number, number] {
+  if (gradMag < 1e-4) return [vx, vz];
+  const gx = dhdx / gradMag;
+  const gz = dhdz / gradMag;
+  const uphill = vx * gx + vz * gz;
+  if (uphill <= 0) return [vx, vz];
+  return [vx - gx * uphill, vz - gz * uphill];
+}
 
 /**
  * First-person wizard controller supporting:
  *  - Pointer-lock mouse look (plus smooth click/touch drag-look fallback)
  *  - Keyboard WASD / Arrows + Shift sprint + Space jump
- *  - Touch controls: directional arrows, sprint button, action button
+ *  - Touch controls: directional arrows, sprint button, jump button, action button
  *  - Right-click hold (or touch Action button) to channel lightning attack
- *  - Eye height 1.7 m with smooth damped ground following
+ *  - Slope limit (> 45°): blocks walking uphill, slides along contours, slides down steep ground
+ *  - Gravity and grounded-only jumping (jumping cannot climb steep cliffs)
+ *  - Solid circle collision against tree trunks, cacti, and rocks
  *  - Double-precision global coordinates aligned with floating-origin shifts
  */
 export class PlayerController {
@@ -27,6 +100,8 @@ export class PlayerController {
   public inWater = false;
   public sprinting = false;
   public isMoving = false;
+  public isGrounded = true;
+  public isSliding = false;
   public pointerLocked = false;
   public wantsCast = false;
 
@@ -36,7 +111,10 @@ export class PlayerController {
   public lastLookDeltaPitch = 0;
 
   private verticalVel = 0;
-  private isGrounded = true;
+  private slideVelX = 0;
+  private slideVelZ = 0;
+  private jumpBufferTimer = 0;
+
   private walkBobPhase = 0;
   private horizontalSpeed = 0;
   private stepAccum = 0;
@@ -45,6 +123,7 @@ export class PlayerController {
   private touchMoveX = 0;
   private touchMoveZ = 0;
   private touchSprint = false;
+  private touchJumpHeld = false;
   private touchAction = false;
   private rightMouseHeld = false;
 
@@ -59,6 +138,11 @@ export class PlayerController {
   private enabled = false;
   private onPointerLockChangeCb: ((locked: boolean) => void) | null = null;
   private onFootstepCb: ((inWater: boolean, speedNorm: number) => void) | null = null;
+
+  // Scratch slope samples to avoid per-frame allocations
+  private readonly _curSlope: SlopeSample = { height: 0, waterLevel: null, dhdx: 0, dhdz: 0, gradMag: 0, normalY: 1 };
+  private readonly _candSlope: SlopeSample = { height: 0, waterLevel: null, dhdx: 0, dhdz: 0, gradMag: 0, normalY: 1 };
+  private readonly _finalSlope: SlopeSample = { height: 0, waterLevel: null, dhdx: 0, dhdz: 0, gradMag: 0, normalY: 1 };
 
   public setCallbacks(
     onPointerLockChange: (locked: boolean) => void,
@@ -75,6 +159,13 @@ export class PlayerController {
 
   public setTouchSprint(active: boolean): void {
     this.touchSprint = active;
+  }
+
+  public setTouchJump(active: boolean): void {
+    if (active && !this.touchJumpHeld) {
+      this.jumpBufferTimer = JUMP_BUFFER_SEC;
+    }
+    this.touchJumpHeld = active;
   }
 
   public setTouchAction(active: boolean): void {
@@ -122,10 +213,12 @@ export class PlayerController {
       this.dragging = false;
       this.rightMouseHeld = false;
       this.touchSprint = false;
+      this.touchJumpHeld = false;
       this.touchAction = false;
       this.touchMoveX = 0;
       this.touchMoveZ = 0;
       this.touchLookId = null;
+      this.jumpBufferTimer = 0;
       this.sprinting = false;
       this.isMoving = false;
       this.wantsCast = false;
@@ -162,7 +255,11 @@ export class PlayerController {
     this.inWater = sample.waterLevel !== null && sample.height < sample.waterLevel - 0.15;
     this.globalY = surfaceY + EYE_HEIGHT;
     this.verticalVel = 0;
+    this.slideVelX = 0;
+    this.slideVelZ = 0;
+    this.jumpBufferTimer = 0;
     this.isGrounded = true;
+    this.isSliding = false;
     this.yaw = yaw;
     this.pitch = pitch;
     this.walkBobPhase = 0;
@@ -182,6 +279,8 @@ export class PlayerController {
     originZ: number,
     shakeX: number,
     shakeY: number,
+    colliders?: readonly SolidCollider[],
+    colliderCount = 0,
   ): void {
     this.lastLookDeltaYaw = 0;
     this.lastLookDeltaPitch = 0;
@@ -198,84 +297,297 @@ export class PlayerController {
     const forwardInput = THREE.MathUtils.clamp(kbForward + this.touchMoveZ, -1, 1);
     const strafeInput = THREE.MathUtils.clamp(kbStrafe + this.touchMoveX, -1, 1);
 
-    const isMoving = Math.abs(forwardInput) > 0.01 || Math.abs(strafeInput) > 0.01;
-    this.isMoving = isMoving;
+    const hasMoveInput = Math.abs(forwardInput) > 0.01 || Math.abs(strafeInput) > 0.01;
+    this.isMoving = hasMoveInput;
     this.sprinting =
-      isMoving && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || this.touchSprint);
+      hasMoveInput &&
+      !this.isSliding &&
+      (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || this.touchSprint);
 
     // Right-click OR Touch Action button channels the wizard's lightning attack
     this.wantsCast = this.rightMouseHeld || this.touchAction;
 
+    // Fetch local lakes once per physics step so slope probes stay fast & consistent
+    const probePad = 14;
+    const lakes = getLakesNearBounds(
+      this.globalX - probePad,
+      this.globalX + probePad,
+      this.globalZ - probePad,
+      this.globalZ + probePad,
+      seedHash,
+      sampleBaseHeightOnly,
+    );
+
+    sampleSlopePlane(this.globalX, this.globalZ, seedHash, lakes, this._curSlope);
+
+    const curSurfaceWater = this._curSlope.waterLevel ?? SEA_LEVEL;
+    const curFloor =
+      this._curSlope.waterLevel !== null && this._curSlope.height < curSurfaceWater - 1.15
+        ? curSurfaceWater - 0.55
+        : this._curSlope.height;
+    const feetY = this.globalY - EYE_HEIGHT;
+    const onSteepNow =
+      !this.inWater &&
+      this._curSlope.normalY < MAX_WALK_SLOPE_COS &&
+      feetY <= this._curSlope.height + 0.45;
+
+    // Compute desired horizontal velocity from input
     const targetSpeed = this.inWater
       ? SWIM_SPEED * (this.sprinting ? 1.35 : 1)
       : this.sprinting
         ? SPRINT_SPEED
         : WALK_SPEED;
 
-    let vx = 0;
-    let vz = 0;
-    if (isMoving) {
+    let moveVx = 0;
+    let moveVz = 0;
+    if (hasMoveInput) {
       const len = Math.hypot(forwardInput, strafeInput);
       const nf = forwardInput / (len > 1 ? len : 1);
       const ns = strafeInput / (len > 1 ? len : 1);
       const sinY = Math.sin(this.yaw);
       const cosY = Math.cos(this.yaw);
-      vx = (-sinY * nf + cosY * ns) * targetSpeed;
-      vz = (-cosY * nf - sinY * ns) * targetSpeed;
+      moveVx = (-sinY * nf + cosY * ns) * targetSpeed;
+      moveVz = (-cosY * nf - sinY * ns) * targetSpeed;
     }
 
     this.horizontalSpeed = THREE.MathUtils.damp(
       this.horizontalSpeed,
-      isMoving ? targetSpeed : 0,
+      hasMoveInput ? targetSpeed : 0,
       11,
       dt,
     );
-
     const moveScale = this.horizontalSpeed / (targetSpeed || 1);
-    if (isMoving) {
-      this.globalX += vx * moveScale * dt;
-      this.globalZ += vz * moveScale * dt;
+    moveVx *= moveScale;
+    moveVz *= moveScale;
+
+    // Steep-ground downhill sliding acceleration (when grounded/scraping on slopes > 45°)
+    if (onSteepNow && this._curSlope.gradMag > 1e-4) {
+      this.isSliding = true;
+      this.isGrounded = false;
+      const gx = this._curSlope.dhdx / this._curSlope.gradMag;
+      const gz = this._curSlope.dhdz / this._curSlope.gradMag;
+      // sin(theta) = gradMag / sqrt(gradMag^2 + 1)
+      const sinSlope = this._curSlope.gradMag * this._curSlope.normalY;
+      const slideAccel = GRAVITY * sinSlope * SLIDE_ACCEL_SCALE;
+      this.slideVelX += -gx * slideAccel * dt;
+      this.slideVelZ += -gz * slideAccel * dt;
+
+      // Clamp max slide speed
+      const sMag = Math.hypot(this.slideVelX, this.slideVelZ);
+      if (sMag > SLIDE_MAX_SPEED) {
+        const k = SLIDE_MAX_SPEED / sMag;
+        this.slideVelX *= k;
+        this.slideVelZ *= k;
+      }
+
+      // Block uphill player input while sliding; allow smooth sideways steering along the cliff contour
+      [moveVx, moveVz] = stripUphillComponent(
+        moveVx,
+        moveVz,
+        this._curSlope.dhdx,
+        this._curSlope.dhdz,
+        this._curSlope.gradMag,
+      );
+      // Slight lateral steering attenuation on steep rock/cliff faces
+      moveVx *= 0.72;
+      moveVz *= 0.72;
+    } else {
+      this.isSliding = false;
+      const damp = Math.exp(-SLIDE_FRICTION * 2.4 * dt);
+      this.slideVelX *= damp;
+      this.slideVelZ *= damp;
+      if (Math.hypot(this.slideVelX, this.slideVelZ) < 0.05) {
+        this.slideVelX = 0;
+        this.slideVelZ = 0;
+      }
     }
 
-    // Sample terrain beneath player in global coordinates
-    const sample = sampleTerrainFull(this.globalX, this.globalZ, seedHash);
-    this.groundY = sample.height;
-    this.waterY = sample.waterLevel;
+    let vx = moveVx + this.slideVelX;
+    let vz = moveVz + this.slideVelZ;
 
-    const surfaceWater = sample.waterLevel ?? SEA_LEVEL;
+    // Candidate horizontal step + slope contour sliding (blocks walking/jumping up slopes > 45°)
+    let candX = this.globalX + vx * dt;
+    let candZ = this.globalZ + vz * dt;
+    const stepDist = Math.hypot(candX - this.globalX, candZ - this.globalZ);
+
+    if (stepDist > 1e-5) {
+      sampleSlopePlane(candX, candZ, seedHash, lakes, this._candSlope);
+      const isCandSteep = this._candSlope.normalY < MAX_WALK_SLOPE_COS;
+      const rise = this._candSlope.height - this._curSlope.height;
+      const chordSteep = rise > stepDist * MAX_WALK_SLOPE_TAN + 0.03;
+
+      // Also block airborne horizontal pushes into cliffs so jumping can never scale a steep slope
+      const airborneCliffHit =
+        !this.isGrounded &&
+        feetY <= this._candSlope.height + 1.35 &&
+        (isCandSteep || chordSteep);
+
+      const goingUphill =
+        vx * this._candSlope.dhdx + vz * this._candSlope.dhdz > 0 ||
+        vx * this._curSlope.dhdx + vz * this._curSlope.dhdz > 0;
+
+      if ((isCandSteep && goingUphill && (this.isGrounded || airborneCliffHit)) || (chordSteep && (this.isGrounded || airborneCliffHit))) {
+        // Use the steeper normal's horizontal gradient for clean contour sliding
+        const useCand = this._candSlope.gradMag >= this._curSlope.gradMag;
+        const dhdx = useCand ? this._candSlope.dhdx : this._curSlope.dhdx;
+        const dhdz = useCand ? this._candSlope.dhdz : this._curSlope.dhdz;
+        const gradMag = useCand ? this._candSlope.gradMag : this._curSlope.gradMag;
+
+        [vx, vz] = stripUphillComponent(vx, vz, dhdx, dhdz, gradMag);
+        candX = this.globalX + vx * dt;
+        candZ = this.globalZ + vz * dt;
+
+        // Verify the slid position doesn't still climb > 45° (e.g. inside a concave cliff notch)
+        sampleSlopePlane(candX, candZ, seedHash, lakes, this._candSlope);
+        const slidRise = this._candSlope.height - this._curSlope.height;
+        const slidDist = Math.hypot(candX - this.globalX, candZ - this.globalZ);
+        if (slidDist > 1e-5 && slidRise > slidDist * MAX_WALK_SLOPE_TAN + 0.03) {
+          // Try a tiny second strip against the new gradient before reverting the uphill step
+          const [vx2, vz2] = stripUphillComponent(
+            vx,
+            vz,
+            this._candSlope.dhdx,
+            this._candSlope.dhdz,
+            this._candSlope.gradMag,
+          );
+          const tx = this.globalX + vx2 * dt;
+          const tz = this.globalZ + vz2 * dt;
+          const tH = sampleTerrainFull(tx, tz, seedHash, lakes).height;
+          const tDist = Math.hypot(tx - this.globalX, tz - this.globalZ);
+          if (tDist > 1e-5 && tH - this._curSlope.height <= tDist * MAX_WALK_SLOPE_TAN + 0.03) {
+            candX = tx;
+            candZ = tz;
+            vx = vx2;
+            vz = vz2;
+          } else {
+            candX = this.globalX;
+            candZ = this.globalZ;
+            vx = 0;
+            vz = 0;
+          }
+        }
+      }
+    }
+
+    // Solid circle-vs-circle resolution against tree trunks, cacti, and rocks (2 solver passes)
+    if (colliders && colliderCount > 0) {
+      const pFeetY = feetY;
+      for (let pass = 0; pass < 2; pass++) {
+        for (let i = 0; i < colliderCount; i++) {
+          const c = colliders[i];
+          // Allow passing above short rocks/stumps if jumping over them
+          if (pFeetY > c.baseY + c.height) continue;
+          const dx = candX - c.x;
+          const dz = candZ - c.z;
+          const minDist = PLAYER_RADIUS + c.radius;
+          const dSq = dx * dx + dz * dz;
+          if (dSq >= minDist * minDist) continue;
+
+          if (dSq > 1e-8) {
+            const dist = Math.sqrt(dSq);
+            const nx = dx / dist;
+            const nz = dz / dist;
+            const push = minDist - dist;
+            candX += nx * push;
+            candZ += nz * push;
+
+            // Cancel slide velocity heading into the trunk so you wrap cleanly around it
+            const vn = this.slideVelX * nx + this.slideVelZ * nz;
+            if (vn < 0) {
+              this.slideVelX -= nx * vn;
+              this.slideVelZ -= nz * vn;
+            }
+          } else {
+            // Exact center overlap fallback: push along player back vector
+            candX += Math.sin(this.yaw) * minDist;
+            candZ += Math.cos(this.yaw) * minDist;
+          }
+        }
+      }
+
+      // Guard: trunk push-out must never force the player into a cliff face > 45°
+      const postH = sampleTerrainFull(candX, candZ, seedHash, lakes).height;
+      const postDist = Math.hypot(candX - this.globalX, candZ - this.globalZ);
+      if (postDist > 0.01 && postH - curFloor > Math.max(0.45, postDist * MAX_WALK_SLOPE_TAN)) {
+        candX = this.globalX;
+        candZ = this.globalZ;
+      }
+    }
+
+    this.globalX = candX;
+    this.globalZ = candZ;
+
+    // Sample final terrain beneath player in global coordinates
+    sampleSlopePlane(this.globalX, this.globalZ, seedHash, lakes, this._finalSlope);
+    this.groundY = this._finalSlope.height;
+    this.waterY = this._finalSlope.waterLevel;
+
+    const surfaceWater = this._finalSlope.waterLevel ?? SEA_LEVEL;
     const standingFloor =
-      sample.waterLevel !== null && sample.height < surfaceWater - 1.15
+      this._finalSlope.waterLevel !== null && this._finalSlope.height < surfaceWater - 1.15
         ? surfaceWater - 0.55
-        : sample.height;
+        : this._finalSlope.height;
 
-    this.inWater = sample.waterLevel !== null && sample.height < surfaceWater - 0.25;
+    this.inWater =
+      this._finalSlope.waterLevel !== null && this._finalSlope.height < surfaceWater - 0.25;
+    const steepUnderfoot = !this.inWater && this._finalSlope.normalY < MAX_WALK_SLOPE_COS;
 
     const targetEyeY = standingFloor + EYE_HEIGHT;
 
-    if (this.keys.has('Space') && (this.isGrounded || this.inWater)) {
-      this.verticalVel = this.inWater ? JUMP_VELOCITY * 0.7 : JUMP_VELOCITY;
-      this.isGrounded = false;
+    // Advance jump input buffer (allows crisp press just before touching down)
+    if (this.jumpBufferTimer > 0) {
+      this.jumpBufferTimer = Math.max(0, this.jumpBufferTimer - dt);
     }
 
+    // Jump ONLY when grounded on walkable ground (never mid-air, never while sliding up cliffs)
+    if (this.jumpBufferTimer > 0 && ((this.isGrounded && !steepUnderfoot && !this.isSliding) || this.inWater)) {
+      this.verticalVel = this.inWater ? JUMP_VELOCITY * 0.68 : JUMP_VELOCITY;
+      this.isGrounded = false;
+      this.isSliding = false;
+      this.jumpBufferTimer = 0;
+    }
+
+    // Gravity & ground landing
     if (!this.isGrounded) {
       this.verticalVel -= GRAVITY * dt;
       this.globalY += this.verticalVel * dt;
+
       if (this.globalY <= targetEyeY) {
         this.globalY = targetEyeY;
-        this.verticalVel = 0;
-        this.isGrounded = true;
+        if (steepUnderfoot) {
+          // Landed on a cliff/slope > 45°: enter slide instead of allowing jump-climbing
+          this.verticalVel = 0;
+          this.isGrounded = false;
+          this.isSliding = true;
+        } else {
+          this.verticalVel = 0;
+          this.isGrounded = true;
+          this.isSliding = false;
+        }
       }
+    } else if (steepUnderfoot) {
+      // Walked onto a steep lip: detach into sliding immediately
+      this.isGrounded = false;
+      this.isSliding = true;
+      this.verticalVel = 0;
+      this.globalY = THREE.MathUtils.damp(this.globalY, targetEyeY, 16, dt);
     } else {
-      const followRate = this.sprinting ? 14 : 11;
-      this.globalY = THREE.MathUtils.damp(this.globalY, targetEyeY, followRate, dt);
-      if (this.globalY < sample.height + 0.95) {
-        this.globalY = sample.height + 0.95;
+      // Snap cleanly if walking off a sharp ledge so gravity takes over naturally
+      if (this.globalY - targetEyeY > 0.65) {
+        this.isGrounded = false;
+        this.verticalVel = 0;
+      } else {
+        const followRate = this.sprinting ? 14 : 11;
+        this.globalY = THREE.MathUtils.damp(this.globalY, targetEyeY, followRate, dt);
+      }
+      if (this.globalY < this._finalSlope.height + 0.95) {
+        this.globalY = this._finalSlope.height + 0.95;
       }
     }
 
-    // Subtle organic head bob & footstep trigger
+    // Subtle organic head bob & footstep trigger (only while grounded and not sliding)
     let bobOffset = 0;
-    if (isMoving && this.isGrounded) {
+    if (hasMoveInput && this.isGrounded && !this.isSliding) {
       const freq = this.inWater ? 5.2 : this.sprinting ? 11.5 : 8.2;
       const amp = this.inWater ? 0.05 : this.sprinting ? 0.09 : 0.05;
       this.walkBobPhase += dt * freq;
@@ -333,6 +645,10 @@ export class PlayerController {
     ) {
       if (this.enabled) e.preventDefault();
     }
+
+    if (e.code === 'Space' && !e.repeat && this.enabled) {
+      this.jumpBufferTimer = JUMP_BUFFER_SEC;
+    }
     this.keys.add(e.code);
   };
 
@@ -346,9 +662,11 @@ export class PlayerController {
     this.rightMouseHeld = false;
     this.touchAction = false;
     this.touchSprint = false;
+    this.touchJumpHeld = false;
     this.touchMoveX = 0;
     this.touchMoveZ = 0;
     this.touchLookId = null;
+    this.jumpBufferTimer = 0;
   };
 
   private handlePointerLockChange = (): void => {

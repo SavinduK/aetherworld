@@ -208,6 +208,79 @@ export class TerrainAudio {
     osc.stop(now + 0.26);
   }
 
+  public playWoodHit(strength = 0.7): void {
+    if (this.muted || !this.ctx || !this.masterGain || !this.noiseBuffer) return;
+    if (this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+
+    const osc = this.ctx.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(165 + strength * 35, now);
+    osc.frequency.exponentialRampToValueAtTime(68, now + 0.09);
+
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.16 * strength, now);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.10);
+
+    osc.connect(g);
+    g.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.11);
+  }
+
+  public playTreeCrash(strength = 0.9): void {
+    if (this.muted || !this.ctx || !this.masterGain || !this.noiseBuffer) return;
+    if (this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(420, now);
+    filter.frequency.exponentialRampToValueAtTime(95, now + 0.42);
+
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.32 * strength, now);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.46);
+
+    src.connect(filter);
+    filter.connect(g);
+    g.connect(this.masterGain);
+    src.start(now, 0.2, 0.48);
+
+    const thud = this.ctx.createOscillator();
+    thud.type = 'sine';
+    thud.frequency.setValueAtTime(92, now);
+    thud.frequency.exponentialRampToValueAtTime(34, now + 0.26);
+    const tg = this.ctx.createGain();
+    tg.gain.setValueAtTime(0.28 * strength, now);
+    tg.gain.exponentialRampToValueAtTime(0.0001, now + 0.28);
+    thud.connect(tg);
+    tg.connect(this.masterGain);
+    thud.start(now);
+    thud.stop(now + 0.29);
+  }
+
+  public playLogPickup(): void {
+    if (this.muted || !this.ctx || !this.masterGain) return;
+    if (this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(520, now);
+    osc.frequency.exponentialRampToValueAtTime(780, now + 0.11);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.14, now);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.16);
+    osc.connect(g);
+    g.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.17);
+  }
+
   public dispose(): void {
     if (this.ctx) {
       this.ctx.close().catch(() => {});

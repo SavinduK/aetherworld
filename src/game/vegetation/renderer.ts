@@ -1,10 +1,12 @@
 import * as THREE from 'three';
-import { CHUNK_SIZE } from '../types';
+import { CHUNK_SIZE, SolidCollider } from '../types';
 import {
   ChunkVegetationState,
   generateChunkVegetation,
+  PlantInstance,
   stepChunkVegetation,
 } from './simulation';
+import { VEG_CELL_SIZE, VEG_GRID_DIM } from './environment';
 import { ALL_SPECIES, SPECIES_BY_ID, SpeciesDefinition, SpeciesId } from './species';
 
 const VARIATION_COUNT = 4;
@@ -1322,6 +1324,7 @@ export class VegetationRenderer {
   private lastOriginZ = 0;
   private packsDirty = true;
   private simAccumSec = 0;
+  private removedFilter: ((plantId: number) => boolean) | null = null;
 
   // Distance culling thresholds tuned for 30+ fps on phones
   private readonly treeNearDist: number;
@@ -1532,6 +1535,168 @@ export class VegetationRenderer {
     }
   }
 
+  public setRemovedPlantFilter(fn: (plantId: number) => boolean): void {
+    this.removedFilter = fn;
+    this.packsDirty = true;
+  }
+
+  public markDirty(): void {
+    this.packsDirty = true;
+  }
+
+  public getPlantById(plantId: number): PlantInstance | null {
+    for (const chunk of this.chunks.values()) {
+      const plants = chunk.plants;
+      for (let i = 0; i < plants.length; i++) {
+        if (plants[i].id === plantId) return plants[i];
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Collect all active (non-removed) plants within `radius` metres of `(gx, gz)` into `out`.
+   */
+  public getPlantsInRadius(
+    gx: number,
+    gz: number,
+    radius: number,
+    out: PlantInstance[],
+  ): number {
+    let count = 0;
+    const minCx = Math.floor((gx - radius - 2) / CHUNK_SIZE);
+    const maxCx = Math.floor((gx + radius + 2) / CHUNK_SIZE);
+    const minCz = Math.floor((gz - radius - 2) / CHUNK_SIZE);
+    const maxCz = Math.floor((gz + radius + 2) / CHUNK_SIZE);
+    const rSq = radius * radius;
+    const rf = this.removedFilter;
+
+    for (let cz = minCz; cz <= maxCz; cz++) {
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        const chunk = this.chunks.get(chunkKey(cx, cz));
+        if (!chunk) continue;
+        const plants = chunk.plants;
+        for (let i = 0; i < plants.length; i++) {
+          const p = plants[i];
+          if (rf && rf(p.id)) continue;
+          const dx = p.x - gx;
+          if (dx > radius || dx < -radius) continue;
+          const dz = p.z - gz;
+          if (dz > radius || dz < -radius) continue;
+          if (dx * dx + dz * dz > rSq) continue;
+          if (count < out.length) out[count] = p;
+          else out.push(p);
+          count++;
+        }
+      }
+    }
+    return count;
+  }
+
+  /** Read 2 m environment conditions from loaded vegetation chunk grids (for fire spread). */
+  public getEnvironmentAt(
+    gx: number,
+    gz: number,
+  ): { rainfall: number; soilMoisture: number; wSnow: number; temperature: number } | null {
+    const cx = Math.floor(gx / CHUNK_SIZE);
+    const cz = Math.floor(gz / CHUNK_SIZE);
+    const chunk = this.chunks.get(chunkKey(cx, cz));
+    if (!chunk) return null;
+    const lx = gx - chunk.env.worldOriginX;
+    const lz = gz - chunk.env.worldOriginZ;
+    const cellX = Math.max(0, Math.min(VEG_GRID_DIM - 1, Math.floor(lx / VEG_CELL_SIZE)));
+    const cellZ = Math.max(0, Math.min(VEG_GRID_DIM - 1, Math.floor(lz / VEG_CELL_SIZE)));
+    const ci = cellZ * VEG_GRID_DIM + cellX;
+    return {
+      rainfall: chunk.env.rainfall[ci],
+      soilMoisture: chunk.env.soilMoisture[ci],
+      wSnow: chunk.env.wSnow[ci],
+      temperature: chunk.env.temperature[ci],
+    };
+  }
+
+  /** Reuse already-built procedural geometry and materials when a tree begins falling. */
+  public getSpeciesMeshParts(
+    speciesId: SpeciesId,
+    variation: number,
+  ): {
+    woodGeo: THREE.BufferGeometry | null;
+    leafGeo: THREE.BufferGeometry | null;
+    woodMat: THREE.Material | null;
+    leafMat: THREE.Material | null;
+  } | null {
+    const pool = this.pools.get(speciesId);
+    if (!pool) return null;
+    const v = variation & 3;
+    const geoSet = pool.geos.variations[v];
+    return {
+      woodGeo: geoSet.wood,
+      leafGeo: geoSet.leaf,
+      woodMat: pool.nearWood[v]?.material as THREE.Material | null ?? null,
+      leafMat: pool.nearLeaf[v]?.material as THREE.Material | null ?? null,
+    };
+  }
+
+  /**
+   * Populate `out` with solid canopy trunk/cactus colliders within `radius` metres
+   * of global `(gx, gz)`. Zero allocations by reusing existing entries in `out`.
+   */
+  public getNearbyColliders(
+    gx: number,
+    gz: number,
+    radius: number,
+    out: SolidCollider[],
+  ): number {
+    let count = 0;
+    const minCx = Math.floor((gx - radius - 2) / CHUNK_SIZE);
+    const maxCx = Math.floor((gx + radius + 2) / CHUNK_SIZE);
+    const minCz = Math.floor((gz - radius - 2) / CHUNK_SIZE);
+    const maxCz = Math.floor((gz + radius + 2) / CHUNK_SIZE);
+    const pad = radius + 2.0;
+    const rf = this.removedFilter;
+
+    for (let cz = minCz; cz <= maxCz; cz++) {
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        const chunk = this.chunks.get(chunkKey(cx, cz));
+        if (!chunk) continue;
+        const plants = chunk.plants;
+        for (let i = 0; i < plants.length; i++) {
+          const p = plants[i];
+          if (rf && rf(p.id)) continue;
+          const sp = SPECIES_BY_ID[p.speciesId];
+          if (sp.layer !== 'canopy') continue;
+
+          const dx = p.x - gx;
+          if (dx > pad || dx < -pad) continue;
+          const dz = p.z - gz;
+          if (dz > pad || dz < -pad) continue;
+
+          // Match visual trunk radius (slim seedlings stay passable above tiny radius)
+          const trunkR = Math.max(0.14, sp.visuals.trunkRadius * p.scale * 1.12);
+          const sumR = radius + trunkR;
+          if (dx * dx + dz * dz > sumR * sumR) continue;
+
+          const height = sp.visuals.matureHeight * p.scale;
+          const kind = sp.category === 'cactus' ? 'cactus' : 'tree';
+          if (count < out.length) {
+            const slot = out[count];
+            slot.x = p.x;
+            slot.z = p.z;
+            slot.baseY = p.y;
+            slot.height = height;
+            slot.radius = trunkR;
+            slot.kind = kind;
+          } else {
+            out.push({ x: p.x, z: p.z, baseY: p.y, height, radius: trunkR, kind });
+          }
+          count++;
+        }
+      }
+    }
+
+    return count;
+  }
+
   public update(
     dt: number,
     elapsed: number,
@@ -1649,8 +1814,10 @@ export class VegetationRenderer {
       if (!_frustum.intersectsSphere(_chunkSphere)) continue;
 
       const plants = chunk.plants;
+      const rf = this.removedFilter;
       for (let i = 0; i < plants.length; i++) {
         const p = plants[i];
+        if (rf && rf(p.id)) continue;
         const dx = p.x - camGX;
         const dz = p.z - camGZ;
         const dSq = dx * dx + dz * dz;

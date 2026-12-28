@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
 import {
+  ArrowUpToLine,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -13,6 +14,7 @@ interface TouchControlsProps {
   isCasting: boolean;
   onMoveChange: (x: number, z: number) => void;
   onSprintChange: (active: boolean) => void;
+  onJumpChange: (active: boolean) => void;
   onActionChange: (active: boolean) => void;
 }
 
@@ -23,9 +25,19 @@ export function TouchControls({
   isCasting,
   onMoveChange,
   onSprintChange,
+  onJumpChange,
   onActionChange,
 }: TouchControlsProps) {
-  const activeArrowsRef = useRef<Set<ArrowKey>>(new Set());
+  const arrowPointersRef = useRef<Record<ArrowKey, Set<number>>>({
+    up: new Set(),
+    down: new Set(),
+    left: new Set(),
+    right: new Set(),
+  });
+  const sprintPointersRef = useRef<Set<number>>(new Set());
+  const jumpPointersRef = useRef<Set<number>>(new Set());
+  const actionPointersRef = useRef<Set<number>>(new Set());
+
   const [pressedArrows, setPressedArrows] = useState<Record<ArrowKey, boolean>>({
     up: false,
     down: false,
@@ -33,52 +45,97 @@ export function TouchControls({
     right: false,
   });
   const [sprintHeld, setSprintHeld] = useState(false);
+  const [jumpHeld, setJumpHeld] = useState(false);
   const [actionHeld, setActionHeld] = useState(false);
 
   const emitMove = () => {
-    const s = activeArrowsRef.current;
-    const x = (s.has('right') ? 1 : 0) - (s.has('left') ? 1 : 0);
-    const z = (s.has('up') ? 1 : 0) - (s.has('down') ? 1 : 0);
-    onMoveChange(x, z);
-    setPressedArrows({
-      up: s.has('up'),
-      down: s.has('down'),
-      left: s.has('left'),
-      right: s.has('right'),
-    });
+    const p = arrowPointersRef.current;
+    const up = p.up.size > 0;
+    const down = p.down.size > 0;
+    const left = p.left.size > 0;
+    const right = p.right.size > 0;
+    onMoveChange((right ? 1 : 0) - (left ? 1 : 0), (up ? 1 : 0) - (down ? 1 : 0));
+    setPressedArrows({ up, down, left, right });
   };
 
   const bindArrow = (key: ArrowKey) => ({
     onPointerDown: (e: React.PointerEvent<HTMLButtonElement>) => {
       e.preventDefault();
       e.stopPropagation();
-      e.currentTarget.setPointerCapture(e.pointerId);
-      activeArrowsRef.current.add(key);
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+      arrowPointersRef.current[key].add(e.pointerId);
       emitMove();
     },
     onPointerUp: (e: React.PointerEvent<HTMLButtonElement>) => {
       e.stopPropagation();
-      activeArrowsRef.current.delete(key);
+      arrowPointersRef.current[key].delete(e.pointerId);
       emitMove();
     },
-    onPointerCancel: () => {
-      activeArrowsRef.current.delete(key);
+    onPointerCancel: (e: React.PointerEvent<HTMLButtonElement>) => {
+      arrowPointersRef.current[key].delete(e.pointerId);
       emitMove();
     },
+    onLostPointerCapture: (e: React.PointerEvent<HTMLButtonElement>) => {
+      if (arrowPointersRef.current[key].delete(e.pointerId)) {
+        emitMove();
+      }
+    },
+    onTouchStart: (e: React.TouchEvent<HTMLButtonElement>) => e.stopPropagation(),
+    onContextMenu: (e: React.MouseEvent) => e.preventDefault(),
+  });
+
+  const bindHoldButton = (
+    setRef: React.MutableRefObject<Set<number>>,
+    setVisual: (active: boolean) => void,
+    emit: (active: boolean) => void,
+  ) => ({
+    onPointerDown: (e: React.PointerEvent<HTMLButtonElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+      const wasActive = setRef.current.size > 0;
+      setRef.current.add(e.pointerId);
+      if (!wasActive) {
+        setVisual(true);
+        emit(true);
+      }
+    },
+    onPointerUp: (e: React.PointerEvent<HTMLButtonElement>) => {
+      e.stopPropagation();
+      setRef.current.delete(e.pointerId);
+      if (setRef.current.size === 0) {
+        setVisual(false);
+        emit(false);
+      }
+    },
+    onPointerCancel: (e: React.PointerEvent<HTMLButtonElement>) => {
+      setRef.current.delete(e.pointerId);
+      if (setRef.current.size === 0) {
+        setVisual(false);
+        emit(false);
+      }
+    },
+    onLostPointerCapture: (e: React.PointerEvent<HTMLButtonElement>) => {
+      if (setRef.current.delete(e.pointerId) && setRef.current.size === 0) {
+        setVisual(false);
+        emit(false);
+      }
+    },
+    onTouchStart: (e: React.TouchEvent<HTMLButtonElement>) => e.stopPropagation(),
     onContextMenu: (e: React.MouseEvent) => e.preventDefault(),
   });
 
   const btnBase =
-    'flex h-13 w-13 touch-none select-none items-center justify-center rounded-lg border transition-transform duration-100';
+    'flex h-11 w-11 sm:h-13 sm:w-13 touch-none select-none items-center justify-center rounded-lg border transition-transform duration-100';
   const arrowIdle =
     'border-white/22 bg-[#132029]/62 text-[#eef5f7] active:scale-95';
   const arrowActive =
     'border-[#f5d080]/80 bg-[#f5c768]/85 text-[#17242b] scale-95';
 
   return (
-    <div className="pointer-events-none fixed inset-x-0 bottom-0 z-15 flex items-end justify-between p-4 md:p-6">
+    <div className="pointer-events-none fixed inset-x-0 bottom-0 z-15 flex items-end justify-between p-3 sm:p-4 md:p-6">
       {/* Left: Four directional arrow keys */}
-      <div className="pointer-events-auto grid grid-cols-3 grid-rows-3 gap-1.5">
+      <div className="pointer-events-auto grid grid-cols-3 grid-rows-3 gap-1 sm:gap-1.5">
         <div />
         <button
           type="button"
@@ -86,7 +143,7 @@ export function TouchControls({
           className={`${btnBase} ${pressedArrows.up ? arrowActive : arrowIdle}`}
           {...bindArrow('up')}
         >
-          <ChevronUp className="h-6 w-6" />
+          <ChevronUp className="h-5 w-5 sm:h-6 sm:w-6" />
         </button>
         <div />
 
@@ -96,7 +153,7 @@ export function TouchControls({
           className={`${btnBase} ${pressedArrows.left ? arrowActive : arrowIdle}`}
           {...bindArrow('left')}
         >
-          <ChevronLeft className="h-6 w-6" />
+          <ChevronLeft className="h-5 w-5 sm:h-6 sm:w-6" />
         </button>
         <div className="flex items-center justify-center">
           <div className="h-2 w-2 rounded-full bg-white/18" />
@@ -107,7 +164,7 @@ export function TouchControls({
           className={`${btnBase} ${pressedArrows.right ? arrowActive : arrowIdle}`}
           {...bindArrow('right')}
         >
-          <ChevronRight className="h-6 w-6" />
+          <ChevronRight className="h-5 w-5 sm:h-6 sm:w-6" />
         </button>
 
         <div />
@@ -117,64 +174,46 @@ export function TouchControls({
           className={`${btnBase} ${pressedArrows.down ? arrowActive : arrowIdle}`}
           {...bindArrow('down')}
         >
-          <ChevronDown className="h-6 w-6" />
+          <ChevronDown className="h-5 w-5 sm:h-6 sm:w-6" />
         </button>
         <div />
       </div>
 
-      {/* Right: Sprint button & Lightning Action button */}
-      <div className="pointer-events-auto flex items-end gap-3">
+      {/* Right: Jump (left of Run), Run, and Lightning Cast buttons */}
+      <div className="pointer-events-auto flex items-end gap-2 sm:gap-3">
+        <button
+          type="button"
+          aria-label="Jump"
+          {...bindHoldButton(jumpPointersRef, setJumpHeld, onJumpChange)}
+          className={`flex h-12 w-12 sm:h-14 sm:w-14 touch-none select-none flex-col items-center justify-center rounded-full border text-[9px] sm:text-[10px] font-semibold tracking-wide transition-transform duration-100 ${
+            jumpHeld
+              ? 'scale-95 border-[#f5d080] bg-[#f5c768]/90 text-[#17242b]'
+              : 'border-white/24 bg-[#132029]/66 text-[#eef5f7]'
+          }`}
+        >
+          <ArrowUpToLine className="h-4 w-4 sm:h-5 sm:w-5" />
+          <span className="mt-0.5">Jump</span>
+        </button>
+
         <button
           type="button"
           aria-label="Sprint"
-          onPointerDown={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            e.currentTarget.setPointerCapture(e.pointerId);
-            setSprintHeld(true);
-            onSprintChange(true);
-          }}
-          onPointerUp={(e) => {
-            e.stopPropagation();
-            setSprintHeld(false);
-            onSprintChange(false);
-          }}
-          onPointerCancel={() => {
-            setSprintHeld(false);
-            onSprintChange(false);
-          }}
-          onContextMenu={(e) => e.preventDefault()}
-          className={`flex h-14 w-14 touch-none select-none flex-col items-center justify-center rounded-full border text-[10px] font-semibold tracking-wide transition-transform duration-100 ${
+          {...bindHoldButton(sprintPointersRef, setSprintHeld, onSprintChange)}
+          className={`flex h-12 w-12 sm:h-14 sm:w-14 touch-none select-none flex-col items-center justify-center rounded-full border text-[9px] sm:text-[10px] font-semibold tracking-wide transition-transform duration-100 ${
             sprintHeld
               ? 'scale-95 border-[#f5d080] bg-[#f5c768]/90 text-[#17242b]'
               : 'border-white/24 bg-[#132029]/66 text-[#eef5f7]'
           }`}
         >
-          <FastForward className="h-5 w-5" />
+          <FastForward className="h-4 w-4 sm:h-5 sm:w-5" />
           <span className="mt-0.5">Run</span>
         </button>
 
         <button
           type="button"
           aria-label="Cast lightning attack"
-          onPointerDown={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            e.currentTarget.setPointerCapture(e.pointerId);
-            setActionHeld(true);
-            onActionChange(true);
-          }}
-          onPointerUp={(e) => {
-            e.stopPropagation();
-            setActionHeld(false);
-            onActionChange(false);
-          }}
-          onPointerCancel={() => {
-            setActionHeld(false);
-            onActionChange(false);
-          }}
-          onContextMenu={(e) => e.preventDefault()}
-          className={`flex h-18 w-18 touch-none select-none flex-col items-center justify-center rounded-full border-2 text-[10px] font-semibold tracking-wide transition-transform duration-100 ${
+          {...bindHoldButton(actionPointersRef, setActionHeld, onActionChange)}
+          className={`flex h-15 w-15 sm:h-18 sm:w-18 touch-none select-none flex-col items-center justify-center rounded-full border-2 text-[9px] sm:text-[10px] font-semibold tracking-wide transition-transform duration-100 ${
             isCasting || actionHeld
               ? 'scale-95 border-[#e3f9ff] bg-[#36bfff]/90 text-[#0c1d28] shadow-[0_0_24px_rgba(74,210,255,0.65)]'
               : manaExhausted
@@ -182,7 +221,7 @@ export function TouchControls({
                 : 'border-[#7be2ff]/70 bg-[#132938]/76 text-[#dff7ff]'
           }`}
         >
-          <Zap className="h-6 w-6" />
+          <Zap className="h-5 w-5 sm:h-6 sm:w-6" />
           <span className="mt-0.5">Cast</span>
         </button>
       </div>
