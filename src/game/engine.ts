@@ -1,11 +1,12 @@
 import * as THREE from 'three';
 import { TerrainAudio } from './audio';
+import { sampleBiomes } from './biomes';
 import { ChunkManager } from './chunkManager';
 import { LightningAttack } from './lightningAttack';
 import { hashSeed } from './noise';
 import { PlayerController } from './player';
 import { createRenderRig, RenderRig } from './rendering';
-import { findScenicSpawn, sampleTerrainFull } from './terrainMath';
+import { findScenicSpawn, sampleSlope, sampleTerrainFull } from './terrainMath';
 import {
   CHUNK_SIZE,
   DEFAULT_LOAD_RADIUS,
@@ -14,6 +15,7 @@ import {
   GameMode,
 } from './types';
 import { createHorizonOceanMesh, createWaterMaterials, WaterMaterialSet } from './water';
+import { VegetationRenderer } from './vegetation/renderer';
 import { WizardHands } from './wizardHands';
 
 const FLOATING_ORIGIN_THRESHOLD = 256;
@@ -40,6 +42,7 @@ export class TerrainEngine {
   private readonly waterMaterials: WaterMaterialSet;
   private readonly horizonOcean: THREE.Mesh;
   private readonly chunkManager: ChunkManager;
+  private readonly vegetation: VegetationRenderer;
   private readonly player: PlayerController;
   private readonly wizardHands: WizardHands;
   private readonly lightning: LightningAttack;
@@ -75,6 +78,10 @@ export class TerrainEngine {
   private readonly _camForward = new THREE.Vector3();
   private readonly _camUp = new THREE.Vector3();
   private readonly _targetPt = new THREE.Vector3();
+  private _biomeWForest = 1;
+  private _biomeWDesert = 0;
+  private _biomeWMountain = 0;
+  private _biomeWSnow = 0;
 
   private readonly resizeObserver: ResizeObserver;
   private readonly onContextLostHandler: (e: Event) => void;
@@ -104,6 +111,14 @@ export class TerrainEngine {
       this.seedHash,
       this.loadRadius,
       this.rig.isMobile,
+    );
+
+    this.vegetation = new VegetationRenderer(
+      this.rig.scene,
+      this.seedHash,
+      this.loadRadius,
+      this.rig.isMobile,
+      this.rig.renderer.capabilities.getMaxAnisotropy(),
     );
 
     // Mount first-person wizard hands directly onto the camera
@@ -257,6 +272,7 @@ export class TerrainEngine {
     const originZ = Math.floor(spawn.z / CHUNK_SIZE) * CHUNK_SIZE;
 
     this.chunkManager.resetSeed(this.seedHash, originX, originZ);
+    this.vegetation.resetSeed(this.seedHash);
     this.player.teleport(spawn.x, spawn.z, this.seedHash, -0.35, -0.06);
     this.chunkManager.update(this.player.globalX, this.player.globalZ);
 
@@ -498,11 +514,37 @@ export class TerrainEngine {
       this.rig.sunDir,
     );
 
+    this.vegetation.update(
+      dt,
+      this.elapsed,
+      this.rig.camera,
+      this.mode === 'title' ? this.spawnX : this.player.globalX,
+      this.mode === 'title' ? this.spawnZ : this.player.globalZ,
+      this.chunkManager.originX,
+      this.chunkManager.originZ,
+    );
+
     this.audioTimer += dt;
     if (this.audioTimer >= 0.25) {
       this.audioTimer = 0;
       this.audio.updateAmbience(this.player.groundY, this.player.inWater);
+      const bx = this.mode === 'title' ? this.spawnX : this.player.globalX;
+      const bz = this.mode === 'title' ? this.spawnZ : this.player.globalZ;
+      const by = this.mode === 'title' ? sampleTerrainFull(bx, bz, this.seedHash).height : this.player.groundY;
+      const bw = sampleBiomes(bx, bz, by, sampleSlope(bx, bz, this.seedHash, 4), this.seedHash);
+      this._biomeWForest = bw.forest;
+      this._biomeWDesert = bw.desert;
+      this._biomeWMountain = bw.mountain;
+      this._biomeWSnow = bw.snow;
     }
+
+    this.rig.updateBiomeGroundBounce(
+      this._biomeWForest,
+      this._biomeWDesert,
+      this._biomeWMountain,
+      this._biomeWSnow,
+      dt,
+    );
 
     this.rig.renderer.render(this.rig.scene, this.rig.camera);
 
@@ -529,6 +571,7 @@ export class TerrainEngine {
     this.player.detach();
     this.lightning.dispose();
     this.wizardHands.dispose();
+    this.vegetation.dispose();
     this.chunkManager.dispose();
     this.horizonOcean.geometry.dispose();
     this.waterMaterials.dispose();

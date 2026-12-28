@@ -14,6 +14,13 @@ export interface RenderRig {
   isSoftwareGl: boolean;
   isMobile: boolean;
   updateSunFollow: (localX: number, localY: number, localZ: number) => void;
+  updateBiomeGroundBounce: (
+    forest: number,
+    desert: number,
+    mountain: number,
+    snow: number,
+    dt: number,
+  ) => void;
   updateFogForRadius: (loadRadiusChunks: number) => { near: number; far: number };
   resize: (width: number, height: number) => void;
   dispose: () => void;
@@ -270,32 +277,38 @@ export function createRenderRig(container: HTMLElement): RenderRig {
   // Warm golden afternoon sun (aligned with snow shadow bias in biomes.ts)
   const sunDir = new THREE.Vector3(0.62, 0.56, 0.54).normalize();
 
-  const sunLight = new THREE.DirectionalLight('#ffebc4', 2.65);
+  const sunLight = new THREE.DirectionalLight('#ffe4b5', 2.55);
   sunLight.position.copy(sunDir).multiplyScalar(220);
   sunLight.castShadow = !isSoftwareGl;
 
-  // Tighter shadows on mobile to keep sustained 60 FPS
+  // Soft shadows tightly focused near the player only (mobile-friendly 30+ fps)
   const shadowMapSize = isMobile ? 1024 : 2048;
-  const shadowHalf = isMobile ? 58 : 96;
+  const shadowHalf = isMobile ? 46 : 74;
   sunLight.shadow.mapSize.set(shadowMapSize, shadowMapSize);
   sunLight.shadow.camera.near = 25;
-  sunLight.shadow.camera.far = 480;
+  sunLight.shadow.camera.far = 420;
   sunLight.shadow.camera.left = -shadowHalf;
   sunLight.shadow.camera.right = shadowHalf;
   sunLight.shadow.camera.top = shadowHalf;
   sunLight.shadow.camera.bottom = -shadowHalf;
-  sunLight.shadow.bias = -0.0004;
-  sunLight.shadow.normalBias = 0.12;
-  sunLight.shadow.radius = isMobile ? 1.8 : 2.5;
+  sunLight.shadow.bias = -0.00035;
+  sunLight.shadow.normalBias = 0.08;
+  sunLight.shadow.radius = isMobile ? 2.6 : 3.2;
   scene.add(sunLight);
   scene.add(sunLight.target);
 
-  // Weaker cool sky fill balanced against deeper earthy bounce so shadows stay rich & sculpted
-  const hemiLight = new THREE.HemisphereLight('#7fb6e6', '#3d4a3a', 0.46);
+  // Soft blue sky + warm biome-tinted ground bounce (keeps bark & foliage undersides rich, never black)
+  const bounceForest = new THREE.Color('#5a7542');
+  const bounceDesert = new THREE.Color('#c89c60');
+  const bounceMountain = new THREE.Color('#746c5c');
+  const bounceSnow = new THREE.Color('#b8cee2');
+  const bounceTarget = bounceForest.clone();
+
+  const hemiLight = new THREE.HemisphereLight('#a6d2f8', bounceForest.clone(), 0.78);
   scene.add(hemiLight);
 
-  // Subtle cool opposing rim fill to keep distant hill silhouettes sculpted
-  const fillLight = new THREE.DirectionalLight('#8cbce8', 0.16);
+  // Very subtle cool opposing rim fill so distant ridges remain sculpted without flattening shadows
+  const fillLight = new THREE.DirectionalLight('#9bc5eb', 0.14);
   fillLight.position.set(-0.62, 0.34, -0.7).normalize().multiplyScalar(150);
   scene.add(fillLight);
 
@@ -327,6 +340,23 @@ export function createRenderRig(container: HTMLElement): RenderRig {
       sz + sunDir.z * 220,
     );
     sunLight.target.updateMatrixWorld();
+  };
+
+  const updateBiomeGroundBounce = (
+    forest: number,
+    desert: number,
+    mountain: number,
+    snow: number,
+    dt: number,
+  ): void => {
+    const sum = forest + desert + mountain + snow || 1;
+    bounceTarget.setRGB(
+      (bounceForest.r * forest + bounceDesert.r * desert + bounceMountain.r * mountain + bounceSnow.r * snow) / sum,
+      (bounceForest.g * forest + bounceDesert.g * desert + bounceMountain.g * mountain + bounceSnow.g * snow) / sum,
+      (bounceForest.b * forest + bounceDesert.b * desert + bounceMountain.b * mountain + bounceSnow.b * snow) / sum,
+    );
+    const alpha = Math.min(1, 1 - Math.exp(-2.2 * Math.max(0.001, dt)));
+    hemiLight.groundColor.lerp(bounceTarget, alpha);
   };
 
   const updateFogForRadius = (loadRadiusChunks: number): { near: number; far: number } => {
@@ -378,6 +408,7 @@ export function createRenderRig(container: HTMLElement): RenderRig {
     isSoftwareGl,
     isMobile,
     updateSunFollow,
+    updateBiomeGroundBounce,
     updateFogForRadius,
     resize,
     dispose,
