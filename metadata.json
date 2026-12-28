@@ -1,0 +1,6 @@
+{
+  "name": "Aetherworld",
+  "description": "First-person low-poly storybook wizard survival adventure across an infinite procedural world.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

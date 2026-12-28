@@ -1,0 +1,218 @@
+/**
+ * Subtle procedural Web Audio ambient wind/water soundscape and footstep foley.
+ * Zero external audio files. Safe to toggle muted at any time.
+ */
+export class TerrainAudio {
+  private ctx: AudioContext | null = null;
+  private masterGain: GainNode | null = null;
+  private windFilter: BiquadFilterNode | null = null;
+  private windGain: GainNode | null = null;
+  private zapOsc: OscillatorNode | null = null;
+  private zapHarmOsc: OscillatorNode | null = null;
+  private zapFilter: BiquadFilterNode | null = null;
+  private zapGain: GainNode | null = null;
+  private crackleFilter: BiquadFilterNode | null = null;
+  private crackleGain: GainNode | null = null;
+  private noiseBuffer: AudioBuffer | null = null;
+  private muted = false;
+  private started = false;
+
+  public get isMuted(): boolean {
+    return this.muted;
+  }
+
+  public unlock(): void {
+    if (this.started) {
+      if (this.ctx && this.ctx.state === 'suspended') {
+        this.ctx.resume().catch(() => {});
+      }
+      return;
+    }
+
+    try {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
+
+      const ctx = new AudioCtx();
+      this.ctx = ctx;
+
+      const master = ctx.createGain();
+      master.gain.value = this.muted ? 0 : 0.45;
+      master.connect(ctx.destination);
+      this.masterGain = master;
+
+      // 2-second pink-ish noise buffer reused for breeze & footsteps
+      const sampleRate = ctx.sampleRate;
+      const length = sampleRate * 2;
+      const buffer = ctx.createBuffer(1, length, sampleRate);
+      const data = buffer.getChannelData(0);
+      let b0 = 0;
+      let b1 = 0;
+      let b2 = 0;
+      for (let i = 0; i < length; i++) {
+        const white = (Math.sin(i * 12.9898) * 43758.5453) % 1;
+        const n = white * 2 - 1;
+        b0 = 0.997 * b0 + n * 0.029;
+        b1 = 0.985 * b1 + n * 0.032;
+        b2 = 0.950 * b2 + n * 0.048;
+        data[i] = (b0 + b1 + b2 + n * 0.08) * 0.55;
+      }
+      this.noiseBuffer = buffer;
+
+      const windSrc = ctx.createBufferSource();
+      windSrc.buffer = buffer;
+      windSrc.loop = true;
+
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.value = 340;
+      filter.Q.value = 0.7;
+
+      const windGain = ctx.createGain();
+      windGain.gain.value = 0.14;
+
+      windSrc.connect(filter);
+      filter.connect(windGain);
+      windGain.connect(master);
+      windSrc.start();
+
+      this.windFilter = filter;
+      this.windGain = windGain;
+
+      // Lightning channeling hum + filtered electric crackle layer
+      const zapOsc = ctx.createOscillator();
+      zapOsc.type = 'sawtooth';
+      zapOsc.frequency.value = 112;
+
+      const zapHarmOsc = ctx.createOscillator();
+      zapHarmOsc.type = 'triangle';
+      zapHarmOsc.frequency.value = 228;
+
+      const zapFilter = ctx.createBiquadFilter();
+      zapFilter.type = 'bandpass';
+      zapFilter.frequency.value = 540;
+      zapFilter.Q.value = 2.4;
+
+      const zapGain = ctx.createGain();
+      zapGain.gain.value = 0.0001;
+
+      zapOsc.connect(zapFilter);
+      zapHarmOsc.connect(zapFilter);
+      zapFilter.connect(zapGain);
+      zapGain.connect(master);
+      zapOsc.start();
+      zapHarmOsc.start();
+
+      const crackleSrc = ctx.createBufferSource();
+      crackleSrc.buffer = buffer;
+      crackleSrc.loop = true;
+
+      const crackleFilter = ctx.createBiquadFilter();
+      crackleFilter.type = 'highpass';
+      crackleFilter.frequency.value = 2100;
+
+      const crackleGain = ctx.createGain();
+      crackleGain.gain.value = 0.0001;
+
+      crackleSrc.connect(crackleFilter);
+      crackleFilter.connect(crackleGain);
+      crackleGain.connect(master);
+      crackleSrc.start();
+
+      this.zapOsc = zapOsc;
+      this.zapHarmOsc = zapHarmOsc;
+      this.zapFilter = zapFilter;
+      this.zapGain = zapGain;
+      this.crackleFilter = crackleFilter;
+      this.crackleGain = crackleGain;
+
+      this.started = true;
+    } catch {
+      // Ignore Web Audio blocks gracefully
+    }
+  }
+
+  public setMuted(mute: boolean): void {
+    this.muted = mute;
+    if (this.masterGain && this.ctx) {
+      this.masterGain.gain.setTargetAtTime(mute ? 0 : 0.45, this.ctx.currentTime, 0.05);
+    }
+  }
+
+  public updateAmbience(elevation: number, inWater: boolean): void {
+    if (!this.ctx || !this.windFilter || !this.windGain) return;
+    const now = this.ctx.currentTime;
+    const altNorm = Math.min(1, Math.max(0, elevation / 180));
+    const freq = inWater ? 240 : 280 + altNorm * 420;
+    const gain = inWater ? 0.18 : 0.11 + altNorm * 0.16;
+    this.windFilter.frequency.setTargetAtTime(freq, now, 0.35);
+    this.windGain.gain.setTargetAtTime(gain, now, 0.35);
+  }
+
+  public playFootstep(inWater: boolean, strength: number): void {
+    if (this.muted || !this.ctx || !this.masterGain || !this.noiseBuffer) return;
+    if (this.ctx.state !== 'running') return;
+
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = inWater ? 'bandpass' : 'lowpass';
+    filter.frequency.value = inWater ? 760 : 320 + strength * 120;
+    filter.Q.value = inWater ? 1.4 : 0.8;
+
+    const env = this.ctx.createGain();
+    env.gain.setValueAtTime(0.0001, now);
+    env.gain.linearRampToValueAtTime((inWater ? 0.12 : 0.085) * strength, now + 0.015);
+    env.gain.exponentialRampToValueAtTime(0.0001, now + (inWater ? 0.19 : 0.11));
+
+    src.connect(filter);
+    filter.connect(env);
+    env.connect(this.masterGain);
+
+    src.start(now, (now * 3.7) % 1.2, 0.22);
+  }
+
+  public setLightningActive(active: boolean, elapsed: number): void {
+    if (!this.ctx || !this.zapGain || !this.zapOsc || !this.zapHarmOsc || !this.zapFilter || !this.crackleGain || !this.crackleFilter) return;
+    const now = this.ctx.currentTime;
+    if (active && !this.muted) {
+      const jitter = Math.sin(elapsed * 43) * 14 + Math.cos(elapsed * 71) * 9;
+      this.zapOsc.frequency.setTargetAtTime(118 + jitter, now, 0.03);
+      this.zapHarmOsc.frequency.setTargetAtTime(244 + jitter * 1.8, now, 0.03);
+      this.zapFilter.frequency.setTargetAtTime(620 + Math.sin(elapsed * 29) * 210, now, 0.04);
+      this.zapGain.gain.setTargetAtTime(0.14, now, 0.045);
+      this.crackleFilter.frequency.setTargetAtTime(1950 + Math.sin(elapsed * 53) * 520, now, 0.03);
+      this.crackleGain.gain.setTargetAtTime(0.18 + Math.abs(Math.sin(elapsed * 37)) * 0.09, now, 0.03);
+    } else {
+      this.zapGain.gain.setTargetAtTime(0.0001, now, 0.06);
+      this.crackleGain.gain.setTargetAtTime(0.0001, now, 0.05);
+    }
+  }
+
+  public playManaFizzle(): void {
+    if (this.muted || !this.ctx || !this.masterGain) return;
+    if (this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(340, now);
+    osc.frequency.exponentialRampToValueAtTime(110, now + 0.24);
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.14, now);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.25);
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.26);
+  }
+
+  public dispose(): void {
+    if (this.ctx) {
+      this.ctx.close().catch(() => {});
+      this.ctx = null;
+    }
+    this.started = false;
+  }
+}
