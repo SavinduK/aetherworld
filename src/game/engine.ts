@@ -6,10 +6,21 @@ import { LightningAttack } from './lightningAttack';
 import { hashSeed } from './noise';
 import { EYE_HEIGHT, PlayerController } from './player';
 import { createRenderRig, RenderRig } from './rendering';
+import { ShieldSpellVisual } from './shieldSpell';
+import {
+  OffHandSpell,
+  PARALYSE_DURATION,
+  PERFECT_PARRY_WINDOW,
+  SkillNodeId,
+  SkillProgressionStore,
+  SkillTreeSnapshot,
+  XP_REWARDS,
+} from './skills/skillTree';
 import { sampleSlope, sampleTerrainFull } from './terrainMath';
 import { getSpawnMagicRuin } from './structures/magicRuins';
 import { MagicRuinRenderer } from './structures/ruinRenderer';
-import { SoulGuardianSystem } from './enemies/soulGuardian';
+import { ChamberInteractTarget, ChamberSpawnPoint, SecretChamberSystem } from './structures/secretChamber';
+import { OrbPlayerOutcome, SoulGuardianSystem } from './enemies/soulGuardian';
 import {
   CHUNK_SIZE,
   DEFAULT_LOAD_RADIUS,
@@ -33,7 +44,7 @@ const FLOATING_ORIGIN_THRESHOLD = 256;
 
 const MAX_LIFE = 100;
 const MAX_MANA = 100;
-const MANA_DRAIN_PER_SEC = 24;
+const MANA_DRAIN_PER_SEC = 36; // 1.5x previous drain (24/s)
 const MANA_REGEN_PER_SEC = 18;
 const MANA_REGEN_DELAY = 0.45;
 const MANA_RECOVER_THRESHOLD = 12;
@@ -43,6 +54,7 @@ export interface EngineCallbacks {
   onHudUpdate: (state: GameHudState) => void;
   onModeChange: (mode: GameMode) => void;
   onContextLost: (lost: boolean) => void;
+  onSkillUpdate?: (snapshot: SkillTreeSnapshot, shieldJustUnlocked?: boolean) => void;
 }
 
 export class TerrainEngine {
@@ -56,11 +68,14 @@ export class TerrainEngine {
   private readonly vegetation: VegetationRenderer;
   private readonly rocks: RockRenderer;
   private readonly ruins: MagicRuinRenderer;
+  private readonly chambers: SecretChamberSystem;
   private readonly guardians: SoulGuardianSystem;
   private readonly interaction: WorldInteractionSystem;
   private readonly player: PlayerController;
   private readonly wizardHands: WizardHands;
   private readonly lightning: LightningAttack;
+  private readonly shieldVisual: ShieldSpellVisual;
+  private readonly skills: SkillProgressionStore;
   private readonly audio: TerrainAudio;
 
   private seed = DEFAULT_SEED;
@@ -74,6 +89,10 @@ export class TerrainEngine {
   private manaRegenCooldown = 0;
   private manaExhausted = false;
   private isCasting = false;
+  private isBlocking = false;
+  private blockHeldTime = 0;
+  private shieldBreakLock = 0;
+  private shieldCastRejected = false;
   private pulseCooldown = 0;
   private logToastSeq = 0;
   private logToastText: string | null = null;
@@ -83,10 +102,14 @@ export class TerrainEngine {
   private spawnZ = 0;
   private spawnYaw = 0;
   private spawnPlatformY = 0;
+  private customSpawn: ChamberSpawnPoint | null = null;
+  private activeInteract: ChamberInteractTarget | null = null;
+  private undergroundFactor = 0;
   private ruinCenterX = 0;
   private ruinCenterZ = 0;
   private titleOrbitAngle = 0.65;
   private playerHitShake = 0;
+  private chamberRumbleShake = 0;
 
   private rafId = 0;
   private disposed = false;
@@ -101,6 +124,8 @@ export class TerrainEngine {
   private readonly _camForward = new THREE.Vector3();
   private readonly _camUp = new THREE.Vector3();
   private readonly _targetPt = new THREE.Vector3();
+  private readonly _chainFrom = new THREE.Vector3();
+  private readonly _chainTo = new THREE.Vector3();
   private _biomeWForest = 1;
   private _biomeWDesert = 0;
   private _biomeWMountain = 0;
@@ -173,7 +198,13 @@ export class TerrainEngine {
       this.rig.renderer.capabilities.getMaxAnisotropy(),
     );
 
+    this.chambers = new SecretChamberSystem(
+      this.rig.scene,
+      this.rig.renderer.capabilities.getMaxAnisotropy(),
+    );
+
     this.audio = new TerrainAudio();
+    this.skills = new SkillProgressionStore(this.seed);
     this.interaction = new WorldInteractionSystem(
       this.rig.scene,
       this.vegetation,
@@ -197,6 +228,17 @@ export class TerrainEngine {
         onTreeCrash: (strength) => this.audio.playTreeCrash(strength),
         onStoneHit: (strength) => this.audio.playStoneHit(strength),
         onStoneBreak: (strength) => this.audio.playStoneBreak(strength),
+        onEntityLightningHit: (entityId) => {
+          const stats = this.skills.getCombatStats();
+          const res = this.guardians.registerLightningShock(entityId, stats.shockParalyseEnabled, PARALYSE_DURATION);
+          return res.wasShocked || res.triggeredParalyse;
+        },
+        onChainArc: (fx, fy, fz, tx, ty, tz) => {
+          this._chainFrom.set(fx - this.chunkManager.originX, fy, fz - this.chunkManager.originZ);
+          this._chainTo.set(tx - this.chunkManager.originX, ty, tz - this.chunkManager.originZ);
+          this.lightning.triggerChainArc(this._chainFrom, this._chainTo);
+          this.audio.playChainLightning();
+        },
       },
     );
     this.interaction.setRockRenderer(this.rocks);
@@ -224,9 +266,46 @@ export class TerrainEngine {
     this.interaction.setPlayerDamageable(playerDamageable);
 
     this.guardians = new SoulGuardianSystem(this.rig.scene, this.seedHash, {
-      onDamagePlayer: (amount) => {
+      onDamagePlayer: (amount, _dirX, _dirZ, unblockable): OrbPlayerOutcome => {
+        const stats = this.skills.getCombatStats();
+        if (this.isBlocking) {
+          if (unblockable && !stats.canBlockUnblockable) {
+            this.isBlocking = false;
+            this.shieldBreakLock = 0.7;
+            this.shieldVisual.triggerShatter();
+            this.audio.playShieldBreak();
+            this.takeDamage(amount);
+            this.playerHitShake = Math.min(1, this.playerHitShake + 0.85);
+            this.showToast('Guard broken!', 1.6);
+            return 'broken';
+          }
+          if (this.blockHeldTime <= PERFECT_PARRY_WINDOW) {
+            this.mana = Math.max(0, this.mana - stats.shieldParryManaCost);
+            this.manaRegenCooldown = MANA_REGEN_DELAY;
+            this.shieldVisual.triggerParryFlash();
+            this.audio.playPerfectParry();
+            if (stats.vitalParryHeal > 0) {
+              this.heal(stats.vitalParryHeal);
+              this.showToast(`Perfect Parry! +${stats.vitalParryHeal} HP`, 1.7);
+            } else {
+              this.showToast('Perfect Parry!', 1.4);
+            }
+            return 'parried';
+          }
+          this.mana = Math.max(0, this.mana - stats.shieldBlockManaCost);
+          this.manaRegenCooldown = MANA_REGEN_DELAY;
+          if (this.mana <= 0) {
+            this.manaExhausted = true;
+            this.isBlocking = false;
+          }
+          this.shieldVisual.triggerBlockFlash();
+          this.audio.playShieldBlock();
+          this.emitHud();
+          return 'blocked';
+        }
         this.takeDamage(amount);
         this.playerHitShake = Math.min(1, this.playerHitShake + 0.72);
+        return 'hit';
       },
       onRegisterTarget: (target) => this.interaction.registerDamageable(target),
       onUnregisterTarget: (id) => this.interaction.unregisterDamageable(id),
@@ -234,6 +313,19 @@ export class TerrainEngine {
       onGuardianHit: (strength) => this.audio.playSoulHit(strength),
       onGuardianDeath: () => this.audio.playSoulDeath(),
       onPlayerImpact: () => this.audio.playPlayerHit(),
+      onRuinDefeated: (ruin) => {
+        this.ruins.unlockRuin(ruin.id);
+        this.chambers.unlockChamber(ruin, this.chunkManager.originX, this.chunkManager.originZ);
+        if (ruin.magicType === 'protection') {
+          this.skills.markYellowRuinCleared();
+        }
+        this.awardXp(XP_REWARDS.guardianKill, `+${XP_REWARDS.guardianKill} XP`);
+        this.audio.playChamberOpen();
+        this.chamberRumbleShake = 0.85;
+      },
+      onEnemyParalysed: () => {
+        this.showToast('Paralysed!', 1.1);
+      },
     });
 
     // Mount first-person wizard hands directly onto the camera
@@ -241,8 +333,12 @@ export class TerrainEngine {
     this.wizardHands.root.visible = false;
     this.rig.camera.add(this.wizardHands.root);
 
+    // Mount translucent golden Shield Spell visual onto the camera
+    this.shieldVisual = new ShieldSpellVisual(this.rig.camera);
+
     // Mount thin 0.2 s dual-hand lightning spell in world scene
     this.lightning = new LightningAttack(this.rig.scene);
+    this.syncCombatStats();
 
     this.player = new PlayerController();
     this.player.setCallbacks(
@@ -282,8 +378,67 @@ export class TerrainEngine {
     }
 
     this.lastTime = performance.now();
+    this.callbacks.onSkillUpdate?.(this.skills.getSnapshot(), false);
     this.emitHud();
     this.tick();
+  }
+
+  private syncCombatStats(): void {
+    const stats = this.skills.getCombatStats();
+    this.interaction.setShockConfig(stats.shockDamage, stats.shockChainEnabled);
+  }
+
+  private awardXp(amount: number, toast?: string): void {
+    this.skills.addXp(amount);
+    this.callbacks.onSkillUpdate?.(this.skills.getSnapshot(), false);
+    if (toast) {
+      this.showToast(toast, 2.2);
+    } else {
+      this.emitHud();
+    }
+  }
+
+  public getSkillSnapshot(): SkillTreeSnapshot {
+    return this.skills.getSnapshot();
+  }
+
+  public unlockSkill(id: SkillNodeId): boolean {
+    const ok = this.skills.unlockWithXp(id);
+    if (!ok) return false;
+    this.syncCombatStats();
+    this.audio.playSkillUnlock();
+    this.callbacks.onSkillUpdate?.(this.skills.getSnapshot(), false);
+    this.emitHud();
+    return true;
+  }
+
+  public setOffHandSpell(spell: OffHandSpell): boolean {
+    const changed = this.skills.setOffHand(spell);
+    if (!changed) return false;
+    if (spell !== 'shield') {
+      this.isBlocking = false;
+      this.blockHeldTime = 0;
+      this.shieldCastRejected = false;
+    }
+    this.syncCombatStats();
+    this.audio.playCrystalChime();
+    this.callbacks.onSkillUpdate?.(this.skills.getSnapshot(), false);
+    this.emitHud();
+    return true;
+  }
+
+  public toggleOffHandSpell(): OffHandSpell {
+    const next = this.skills.toggleOffHand();
+    if (next !== 'shield') {
+      this.isBlocking = false;
+      this.blockHeldTime = 0;
+      this.shieldCastRejected = false;
+    }
+    this.syncCombatStats();
+    this.audio.playCrystalChime();
+    this.callbacks.onSkillUpdate?.(this.skills.getSnapshot(), false);
+    this.emitHud();
+    return next;
   }
 
   public getEquipSockets(): { left: THREE.Object3D; right: THREE.Object3D } {
@@ -301,6 +456,60 @@ export class TerrainEngine {
   public heal(amount: number): void {
     this.life = Math.max(0, Math.min(MAX_LIFE, this.life + amount));
     this.emitHud();
+  }
+
+  private showToast(text: string, duration = 2.0): void {
+    this.logToastSeq++;
+    this.logToastText = text;
+    this.logToastTimer = duration;
+    this.emitHud();
+  }
+
+  public interact(): void {
+    if (this.mode !== 'playing' || !this.activeInteract) return;
+    const t = this.activeInteract;
+    if (t.kind === 'enter') {
+      const sp = this.chambers.getEnterSpawnPoint(t.ruinId);
+      if (sp) {
+        this.rebaseToWorld(sp.x, sp.z);
+        this.player.teleport(sp.x, sp.z, this.seedHash, sp.yaw, -0.04, sp.y);
+        this.undergroundFactor = 1;
+        this.chunkManager.update(this.player.globalX, this.player.globalZ);
+        this.audio.playCrystalChime();
+        this.emitHud();
+      }
+    } else if (t.kind === 'exit') {
+      const sp = this.chambers.getExitSpawnPoint(t.ruinId);
+      if (sp) {
+        this.rebaseToWorld(sp.x, sp.z);
+        this.player.teleport(sp.x, sp.z, this.seedHash, sp.yaw, -0.04, sp.y);
+        this.undergroundFactor = 0;
+        this.chunkManager.update(this.player.globalX, this.player.globalZ);
+        this.audio.playCrystalChime();
+        this.emitHud();
+      }
+    } else if (t.kind === 'bed') {
+      this.heal(20);
+      const sp = this.chambers.getBedSpawnPoint(t.ruinId);
+      if (sp) this.customSpawn = sp;
+      this.audio.playBedRest();
+      this.showToast('+20 HP · Spawn set', 2.4);
+    } else if (t.kind === 'chest') {
+      if (this.chambers.openChest(t.ruinId)) {
+        this.audio.playChestOpen();
+        this.showToast('Chest opened', 2.2);
+      }
+    } else if (t.kind === 'crystal') {
+      const unlockedShield = this.skills.touchCrystal();
+      this.syncCombatStats();
+      if (unlockedShield) {
+        this.audio.playSkillUnlock();
+      } else {
+        this.audio.playCrystalChime();
+      }
+      this.callbacks.onSkillUpdate?.(this.skills.getSnapshot(), unlockedShield);
+      this.setMode('skilltree');
+    }
   }
 
   /** Register a future animal/entity so falling trees and spells can damage it cleanly. */
@@ -329,6 +538,11 @@ export class TerrainEngine {
     this.player.setTouchAction(active);
   }
 
+  public setTouchBlock(active: boolean): void {
+    this.audio.unlock();
+    this.player.setTouchBlock(active);
+  }
+
   public isMuted(): boolean {
     return this.audio.isMuted;
   }
@@ -354,6 +568,9 @@ export class TerrainEngine {
     } else {
       this.player.setEnabled(false);
       this.isCasting = false;
+      this.isBlocking = false;
+      this.blockHeldTime = 0;
+      this.shieldVisual.update(0.016, this.elapsed, false, this.skills.hasSkill('shield_t3'));
       this.audio.setLightningActive(false, this.elapsed);
       if (nextMode === 'title') {
         this.wizardHands.root.visible = false;
@@ -381,8 +598,20 @@ export class TerrainEngine {
     this.manaRegenCooldown = 0;
     this.isCasting = false;
     this.pulseCooldown = 0;
-    this.rebaseToWorld(this.spawnX, this.spawnZ);
-    this.player.teleport(this.spawnX, this.spawnZ, this.seedHash, this.spawnYaw, -0.06);
+    if (this.customSpawn) {
+      this.rebaseToWorld(this.customSpawn.x, this.customSpawn.z);
+      this.player.teleport(
+        this.customSpawn.x,
+        this.customSpawn.z,
+        this.seedHash,
+        this.customSpawn.yaw,
+        -0.04,
+        this.customSpawn.y,
+      );
+    } else {
+      this.rebaseToWorld(this.spawnX, this.spawnZ);
+      this.player.teleport(this.spawnX, this.spawnZ, this.seedHash, this.spawnYaw, -0.06);
+    }
     this.chunkManager.update(this.player.globalX, this.player.globalZ);
     this.emitHud();
   }
@@ -398,8 +627,12 @@ export class TerrainEngine {
     this.spawnZ = spawnRuin.spawnPlayerZ;
     this.spawnYaw = spawnRuin.spawnPlayerYaw;
     this.spawnPlatformY = spawnRuin.platformY;
+    this.customSpawn = null;
+    this.activeInteract = null;
+    this.undergroundFactor = 0;
     this.titleOrbitAngle = spawnRuin.rotationY + Math.PI * 0.85;
     this.playerHitShake = 0;
+    this.chamberRumbleShake = 0;
 
     const originX = Math.floor(spawnRuin.x / CHUNK_SIZE) * CHUNK_SIZE;
     const originZ = Math.floor(spawnRuin.z / CHUNK_SIZE) * CHUNK_SIZE;
@@ -408,8 +641,13 @@ export class TerrainEngine {
     this.vegetation.resetSeed(this.seedHash);
     this.rocks.resetSeed(this.seedHash);
     this.ruins.resetSeed(this.seedHash);
+    this.chambers.resetSeed();
+    this.skills.resetSeed(this.seed);
+    this.syncCombatStats();
+    this.rig.setRuinHoles([]);
     this.interaction.resetSeed(this.seedHash);
     this.guardians.resetSeed(this.seedHash);
+    this.callbacks.onSkillUpdate?.(this.skills.getSnapshot(), false);
     this.player.teleport(this.spawnX, this.spawnZ, this.seedHash, this.spawnYaw, -0.06);
     this.ruins.update(this.elapsed, this.ruinCenterX, this.ruinCenterZ, originX, originZ);
     this.guardians.update(
@@ -474,14 +712,59 @@ export class TerrainEngine {
   }
 
   private updateManaAndCasting(dt: number): boolean {
+    const stats = this.skills.getCombatStats();
     const wantsCast = this.mode === 'playing' && this.player.wantsCast;
+    const wantsBlock = this.mode === 'playing' && stats.shieldEquipped && this.player.wantsBlock;
     let shouldTriggerPulse = false;
 
     this.pulseCooldown = Math.max(0, this.pulseCooldown - dt);
+    this.shieldBreakLock = Math.max(0, this.shieldBreakLock - dt);
 
-    if (wantsCast && !this.manaExhausted && this.mana > 0.1) {
+    // Shield Spell guard (Q / Touch Shield button) — Off Hand only
+    const prevBlocking = this.isBlocking;
+    if (!wantsBlock) {
+      this.shieldCastRejected = false;
+    }
+    if (wantsBlock && this.shieldBreakLock <= 0 && !this.manaExhausted && !this.shieldCastRejected) {
+      if (!prevBlocking) {
+        if (this.mana >= stats.shieldCastManaCost) {
+          this.mana = Math.max(0, this.mana - stats.shieldCastManaCost);
+          this.manaRegenCooldown = MANA_REGEN_DELAY;
+          this.isBlocking = true;
+          this.blockHeldTime = 0;
+          if (this.mana <= 0) {
+            this.manaExhausted = true;
+            this.isBlocking = false;
+            this.audio.playManaFizzle();
+          }
+        } else {
+          this.shieldCastRejected = true;
+          this.isBlocking = false;
+          this.blockHeldTime = 0;
+          this.audio.playManaFizzle();
+        }
+      } else if (this.mana > 0.1) {
+        this.isBlocking = true;
+        this.blockHeldTime += dt;
+        this.mana = Math.max(0, this.mana - stats.shieldHoldManaPerSec * dt);
+        this.manaRegenCooldown = Math.max(this.manaRegenCooldown, 0.28);
+        if (this.mana <= 0) {
+          this.manaExhausted = true;
+          this.isBlocking = false;
+          this.audio.playManaFizzle();
+        }
+      } else {
+        this.isBlocking = false;
+        this.blockHeldTime = 0;
+      }
+    } else {
+      this.isBlocking = false;
+      this.blockHeldTime = 0;
+    }
+
+    if (wantsCast && !this.isBlocking && !this.manaExhausted && this.mana > 0.1) {
       this.isCasting = true;
-      this.mana = Math.max(0, this.mana - MANA_DRAIN_PER_SEC * dt);
+      this.mana = Math.max(0, this.mana - stats.shockManaDrainPerSec * dt);
       this.manaRegenCooldown = MANA_REGEN_DELAY;
 
       if (this.pulseCooldown <= 0) {
@@ -496,16 +779,19 @@ export class TerrainEngine {
       }
     } else {
       this.isCasting = false;
-      if (this.manaRegenCooldown > 0) {
-        this.manaRegenCooldown = Math.max(0, this.manaRegenCooldown - dt);
-      } else if (this.mana < MAX_MANA) {
-        this.mana = Math.min(MAX_MANA, this.mana + MANA_REGEN_PER_SEC * dt);
-        if (this.manaExhausted && this.mana >= MANA_RECOVER_THRESHOLD) {
-          this.manaExhausted = false;
+      if (!this.isBlocking) {
+        if (this.manaRegenCooldown > 0) {
+          this.manaRegenCooldown = Math.max(0, this.manaRegenCooldown - dt);
+        } else if (this.mana < MAX_MANA) {
+          this.mana = Math.min(MAX_MANA, this.mana + MANA_REGEN_PER_SEC * dt);
+          if (this.manaExhausted && this.mana >= MANA_RECOVER_THRESHOLD) {
+            this.manaExhausted = false;
+          }
         }
       }
     }
 
+    this.shieldVisual.update(dt, this.elapsed, this.isBlocking, stats.canBlockUnblockable);
     this.audio.setLightningActive(this.lightning.isPulseVisible || this.isCasting, this.elapsed);
     return shouldTriggerPulse;
   }
@@ -541,6 +827,7 @@ export class TerrainEngine {
   }
 
   private emitHud(): void {
+    const snap = this.skills.getSnapshot();
     this.callbacks.onHudUpdate({
       life: Math.round(this.life),
       maxLife: MAX_LIFE,
@@ -553,6 +840,13 @@ export class TerrainEngine {
       pointerLocked: this.player.pointerLocked,
       logToastSeq: this.logToastSeq,
       logToastText: this.logToastText,
+      interactPrompt: this.activeInteract?.label ?? null,
+      interactKey: this.activeInteract?.key ?? null,
+      xp: snap.xp,
+      shieldUnlocked: this.skills.hasSkill('shield_base'),
+      isBlocking: this.isBlocking,
+      mainHandSpell: snap.mainHand,
+      offHandSpell: snap.offHand,
     });
   }
 
@@ -595,12 +889,14 @@ export class TerrainEngine {
     } else if (this.mode === 'playing') {
       const shouldPulse = this.updateManaAndCasting(dt);
 
-      // Subtle light camera kick during lightning pulse, falling-tree impact, or orb impact
+      // Subtle light camera kick during lightning pulse, falling-tree impact, orb hit, or chamber rumble
       this.playerHitShake = Math.max(0, this.playerHitShake - dt * 2.8);
+      this.chamberRumbleShake = Math.max(0, this.chamberRumbleShake - dt * 0.48);
       const shakeAmp =
         (this.lightning.isPulseVisible ? 0.008 : 0) +
         this.interaction.impactShake * 0.06 +
-        this.playerHitShake * 0.095;
+        this.playerHitShake * 0.095 +
+        this.chamberRumbleShake * 0.032;
       const shakeX = Math.sin(this.elapsed * 58) * shakeAmp;
       const shakeY = Math.cos(this.elapsed * 67) * shakeAmp;
 
@@ -631,6 +927,13 @@ export class TerrainEngine {
         this._colliderPool,
         colliderCount,
       );
+      colliderCount = this.chambers.appendColliders(
+        this.player.globalX,
+        this.player.globalZ,
+        this.player.globalY - EYE_HEIGHT,
+        this._colliderPool,
+        colliderCount,
+      );
 
       this.player.update(
         dt,
@@ -649,11 +952,37 @@ export class TerrainEngine {
           if (ruinY === null) return rockY;
           return Math.max(rockY, ruinY);
         },
+        (gx, gz, feetY, radius) =>
+          this.chambers.queryFloorAndContainment(gx, gz, feetY, radius),
       );
       this.checkFloatingOrigin();
       this.chunkManager.update(this.player.globalX, this.player.globalZ);
 
+      // Track underground depth for cozy cavern lighting & contextual interact prompts
+      const curCh = this.chambers.queryFloorAndContainment(
+        this.player.globalX,
+        this.player.globalZ,
+        this.player.globalY - EYE_HEIGHT,
+        0.42,
+      );
+      const targetUnderground = curCh ? curCh.undergroundFactor : 0;
+      this.undergroundFactor = THREE.MathUtils.damp(this.undergroundFactor, targetUnderground, 5.5, dt);
+      const prevInteractKind = this.activeInteract?.kind ?? null;
+      const prevInteractRuin = this.activeInteract?.ruinId ?? -1;
+      this.activeInteract = this.chambers.findNearestInteractable(
+        this.player.globalX,
+        this.player.globalZ,
+        this.player.globalY - EYE_HEIGHT,
+      );
+      if (
+        (this.activeInteract?.kind ?? null) !== prevInteractKind ||
+        (this.activeInteract?.ruinId ?? -1) !== prevInteractRuin
+      ) {
+        this.emitHud();
+      }
+
       // Aspect-aware lower-corner wizard hands
+      const combatStats = this.skills.getCombatStats();
       this.wizardHands.addLookInertia(this.player.lastLookDeltaYaw, this.player.lastLookDeltaPitch);
       this.wizardHands.update(
         dt,
@@ -663,6 +992,8 @@ export class TerrainEngine {
         this.player.sprinting,
         this.isCasting || this.lightning.isPulseVisible,
         this.player.inWater,
+        combatStats.offHand,
+        this.isBlocking,
       );
 
       // Sync world transforms BEFORE reading palm positions & crosshair raycast
@@ -687,7 +1018,12 @@ export class TerrainEngine {
       }
 
       if (shouldPulse) {
-        this.lightning.triggerPulse(this._leftPalm, this._rightPalm, this._targetPt);
+        this.lightning.triggerPulse(
+          this._leftPalm,
+          this._rightPalm,
+          this._targetPt,
+          combatStats.dualShock,
+        );
         this.interaction.applyLightningHit(this._rayHit, this.player.globalX, this.player.globalZ);
       }
 
@@ -746,7 +1082,21 @@ export class TerrainEngine {
       this.mode === 'title' ? this.ruinCenterZ : this.player.globalZ,
       this.chunkManager.originX,
       this.chunkManager.originZ,
+      dt,
     );
+
+    this.chambers.update(
+      this.elapsed,
+      dt,
+      this.chunkManager.originX,
+      this.chunkManager.originZ,
+    );
+
+    // Smooth atmospheric lighting, fog & bloom shift when descending into the subterranean secret room
+    const ug = this.undergroundFactor;
+    this.rig.sunLight.intensity = 2.55 * (1 - ug * 0.90);
+    this.rig.hemiLight.intensity = 0.78 * (1 - ug * 0.42);
+    this.rig.updateUndergroundAtmosphere(ug);
 
     this.guardians.update(
       dt,
@@ -803,7 +1153,7 @@ export class TerrainEngine {
       dt,
     );
 
-    this.rig.renderer.render(this.rig.scene, this.rig.camera);
+    this.rig.renderFrame();
 
     this.hudTimer += dt;
     if (this.hudTimer >= 0.065) {
@@ -826,10 +1176,12 @@ export class TerrainEngine {
     this.rig.renderer.domElement.removeEventListener('webglcontextlost', this.onContextLostHandler);
     this.rig.renderer.domElement.removeEventListener('webglcontextrestored', this.onContextRestoredHandler);
     this.player.detach();
+    this.shieldVisual.dispose();
     this.lightning.dispose();
     this.wizardHands.dispose();
     this.guardians.dispose();
     this.interaction.dispose();
+    this.chambers.dispose();
     this.ruins.dispose();
     this.rocks.dispose();
     this.vegetation.dispose();

@@ -39,10 +39,19 @@ export class LightningAttack {
   private readonly sparkVels: THREE.Vector3[] = [];
   private readonly sparkAges: Float32Array;
   private readonly flashLight: THREE.PointLight;
+  private readonly chainGeo: THREE.BufferGeometry;
+  private readonly chainPositions: Float32Array;
+  private readonly chainMat: THREE.MeshBasicMaterial;
+  private readonly chainMesh: THREE.Mesh;
+  private readonly chainStart = new THREE.Vector3();
+  private readonly chainEnd = new THREE.Vector3();
+  private chainAge = 1;
+  private chainSeed = 7;
 
   private pulseAge = PULSE_DURATION + 1; // starts inactive
   private pulseSeed = 1;
   private pulseActive = false;
+  private pulseDualHand = true;
 
   private readonly _pA = new THREE.Vector3();
   private readonly _mid = new THREE.Vector3();
@@ -146,6 +155,24 @@ export class LightningAttack {
     // Subtle dynamic light bounce illuminating wizard hands & nearby ground
     this.flashLight = new THREE.PointLight('#6fd9ff', 0, 11, 2.0);
     this.group.add(this.flashLight);
+
+    // Chain lightning jump arc (independent of primary hand pulse visibility)
+    this.chainGeo = new THREE.BufferGeometry();
+    this.chainPositions = new Float32Array(BOLT_SEGMENTS * 6 * 3);
+    this.chainGeo.setAttribute('position', new THREE.BufferAttribute(this.chainPositions, 3));
+    this.chainMat = new THREE.MeshBasicMaterial({
+      color: '#7ee6ff',
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.chainMesh = new THREE.Mesh(this.chainGeo, this.chainMat);
+    this.chainMesh.frustumCulled = false;
+    this.chainMesh.visible = false;
+    this.chainMesh.renderOrder = 15;
+    scene.add(this.chainMesh);
   }
 
   private addRibbon(
@@ -185,20 +212,26 @@ export class LightningAttack {
   }
 
   /**
-   * Triggers a fresh crisp ~0.2 s lightning bolt pulse from both hands to the target point.
+   * Triggers a fresh crisp ~0.2 s lightning bolt pulse from both hands (or right main hand only).
    */
-  public triggerPulse(leftPalm: THREE.Vector3, rightPalm: THREE.Vector3, targetPoint: THREE.Vector3): void {
+  public triggerPulse(
+    leftPalm: THREE.Vector3,
+    rightPalm: THREE.Vector3,
+    targetPoint: THREE.Vector3,
+    dualHand = true,
+  ): void {
     this.pulseAge = 0;
     this.pulseActive = true;
+    this.pulseDualHand = dualHand;
     this.pulseSeed = (this.pulseSeed + 3.17) % 1000;
     this.group.visible = true;
 
-    // Seed small crisp spark particles at palms & target point
+    // Seed small crisp spark particles at active palm(s) & target point
     for (let i = 0; i < SPARK_COUNT; i++) {
       this.sparkAges[i] = Math.abs(this.hashNoise(i * 4.3, this.pulseSeed)) * 0.22;
       const sp = this.sparkMeshes[i];
       if (i < 3) {
-        sp.position.copy(leftPalm);
+        sp.position.copy(dualHand ? leftPalm : rightPalm);
       } else if (i < 6) {
         sp.position.copy(rightPalm);
       } else {
@@ -215,6 +248,70 @@ export class LightningAttack {
     }
   }
 
+  public triggerChainArc(fromLocal: THREE.Vector3, toLocal: THREE.Vector3): void {
+    this.chainStart.copy(fromLocal);
+    this.chainEnd.copy(toLocal);
+    this.chainAge = 0;
+    this.chainSeed = (this.chainSeed + 4.91) % 1000;
+    this.chainMesh.visible = true;
+  }
+
+  private updateChainArc(dt: number, camera: THREE.PerspectiveCamera): void {
+    if (this.chainAge >= 0.24) {
+      this.chainMesh.visible = false;
+      return;
+    }
+    this.chainAge += dt;
+    const t = this.chainAge / 0.24;
+    if (t >= 1) {
+      this.chainMesh.visible = false;
+      return;
+    }
+    const fade = 1 - t * t;
+    this.chainMat.opacity = 0.92 * fade;
+    const subSeed = this.chainSeed + Math.floor(this.chainAge * 26) * 2.13;
+
+    this._dir.subVectors(this.chainEnd, this.chainStart);
+    const len = this._dir.length() || 1;
+    this._dir.divideScalar(len);
+    this._upVec.set(0, 1, 0);
+    if (Math.abs(this._dir.dot(this._upVec)) > 0.9) this._upVec.set(1, 0, 0);
+    this._sideVec.crossVectors(this._dir, this._upVec).normalize();
+    this._upVec.crossVectors(this._sideVec, this._dir).normalize();
+
+    for (let i = 0; i <= BOLT_SEGMENTS; i++) {
+      const u = i / BOLT_SEGMENTS;
+      const env = Math.sin(u * Math.PI);
+      const pt = this._pts[i];
+      pt.lerpVectors(this.chainStart, this.chainEnd, u);
+      pt.addScaledVector(this._sideVec, this.hashNoise(i * 3.1 + 2.4, subSeed) * 0.42 * env);
+      pt.addScaledVector(this._upVec, this.hashNoise(i * 2.7 + 9.2, subSeed) * 0.34 * env);
+    }
+
+    const arr = this.chainPositions;
+    let o = 0;
+    const camPos = camera.position;
+    const wBase = 0.058 * fade;
+    for (let i = 0; i < BOLT_SEGMENTS; i++) {
+      const c = this._pts[i];
+      const n = this._pts[i + 1];
+      const segDir = this._pA.subVectors(n, c);
+      this._toCam.subVectors(camPos, c);
+      this._perp.crossVectors(segDir, this._toCam).normalize();
+      const px = this._perp.x * wBase;
+      const py = this._perp.y * wBase;
+      const pz = this._perp.z * wBase;
+      arr[o++] = c.x - px; arr[o++] = c.y - py; arr[o++] = c.z - pz;
+      arr[o++] = c.x + px; arr[o++] = c.y + py; arr[o++] = c.z + pz;
+      arr[o++] = n.x + px; arr[o++] = n.y + py; arr[o++] = n.z + pz;
+
+      arr[o++] = c.x - px; arr[o++] = c.y - py; arr[o++] = c.z - pz;
+      arr[o++] = n.x + px; arr[o++] = n.y + py; arr[o++] = n.z + pz;
+      arr[o++] = n.x - px; arr[o++] = n.y - py; arr[o++] = n.z - pz;
+    }
+    (this.chainGeo.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+  }
+
   public get isPulseVisible(): boolean {
     return this.pulseActive;
   }
@@ -227,6 +324,7 @@ export class LightningAttack {
     rightPalm: THREE.Vector3,
     targetPoint: THREE.Vector3,
   ): void {
+    this.updateChainArc(dt, camera);
     if (!this.pulseActive) {
       this.group.visible = false;
       this.flashLight.intensity = 0;
@@ -260,6 +358,7 @@ export class LightningAttack {
     this.sparkMat.opacity = 0.9 * fade;
 
     // Subtle localized glow points
+    this.leftGlow.visible = this.pulseDualHand;
     this.leftGlow.position.copy(leftPalm);
     this.rightGlow.position.copy(rightPalm);
     this.targetGlow.position.copy(targetPoint);
@@ -270,14 +369,23 @@ export class LightningAttack {
     this.targetGlow.scale.setScalar(gScale * THREE.MathUtils.smoothstep(reach, 0.6, 1.0));
 
     // Gentle dynamic light flash
-    this._mid.lerpVectors(leftPalm, rightPalm, 0.5).lerp(targetPoint, 0.55);
+    if (this.pulseDualHand) {
+      this._mid.lerpVectors(leftPalm, rightPalm, 0.5).lerp(targetPoint, 0.55);
+    } else {
+      this._mid.copy(rightPalm).lerp(targetPoint, 0.55);
+    }
     this.flashLight.position.copy(this._mid);
-    this.flashLight.intensity = 1.65 * fade;
+    this.flashLight.intensity = (this.pulseDualHand ? 1.65 : 1.15) * fade;
 
     const camPos = camera.position;
 
     for (let r = 0; r < this.ribbons.length; r++) {
       const bolt = this.ribbons[r];
+      if (!this.pulseDualHand && bolt.side === -1) {
+        bolt.mesh.visible = false;
+        continue;
+      }
+      bolt.mesh.visible = true;
       const start = bolt.side === -1 ? leftPalm : rightPalm;
 
       this._dir.subVectors(targetPoint, start);
@@ -385,9 +493,12 @@ export class LightningAttack {
 
   public dispose(): void {
     this.group.parent?.remove(this.group);
+    this.chainMesh.parent?.remove(this.chainMesh);
     for (const r of this.ribbons) {
       r.mesh.geometry.dispose();
     }
+    this.chainGeo.dispose();
+    this.chainMat.dispose();
     this.sharedGlowGeo.dispose();
     this.sharedTargetGlowGeo.dispose();
     this.sharedSparkGeo.dispose();

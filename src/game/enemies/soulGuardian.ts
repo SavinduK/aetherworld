@@ -5,7 +5,7 @@ import { RegisteredWorldTarget } from '../interaction/interactionSystem';
 import { getMagicRuinsNearBounds, MagicRuinData } from '../structures/magicRuins';
 import { MAGIC_TYPE_BY_ID, MagicTypeDefinition, MagicTypeId } from '../structures/magicTypes';
 
-const GUARDIAN_MAX_HP = 150;
+const GUARDIAN_MAX_HP = 300;
 const ORB_PLAYER_DAMAGE = 15;
 const ORB_SPEED = 9.8;
 const ORB_MAX_LIFE = 4.2;
@@ -26,14 +26,18 @@ const DEATH_TOTAL_DURATION = 1.85;
 
 type GuardianState = 'idle' | 'engaged' | 'windup' | 'release' | 'recover' | 'dead';
 
+export type OrbPlayerOutcome = 'hit' | 'blocked' | 'parried' | 'broken';
+
 export interface SoulGuardianCallbacks {
-  onDamagePlayer: (amount: number, dirX: number, dirZ: number) => void;
+  onDamagePlayer: (amount: number, dirX: number, dirZ: number, unblockable: boolean) => OrbPlayerOutcome;
   onRegisterTarget: (target: RegisteredWorldTarget) => void;
   onUnregisterTarget: (id: number) => void;
   onOrbLaunch: () => void;
   onGuardianHit: (strength: number) => void;
   onGuardianDeath: () => void;
   onPlayerImpact: () => void;
+  onRuinDefeated?: (ruin: MagicRuinData) => void;
+  onEnemyParalysed?: () => void;
 }
 
 function makeRng(seed: number): () => number {
@@ -410,6 +414,9 @@ interface ActiveEnergyOrb {
   age: number;
   colorHex: string;
   schoolType: MagicTypeId;
+  unblockable: boolean;
+  reflected: boolean;
+  ownerEntityId: number;
 }
 
 interface GuardianInstance {
@@ -458,6 +465,12 @@ interface GuardianInstance {
   firedThisCast: boolean;
   hitFlashTimer: number;
   recoilTilt: number;
+  shotsFired: number;
+  paralyseTimer: number;
+  shockedTimer: number;
+  consecutiveShockHits: number;
+  shockDecayTimer: number;
+  sparkAccum: number;
 
   deathTimer: number;
   deathDebris: ShardDebris[];
@@ -953,6 +966,12 @@ export class SoulGuardianSystem {
       firedThisCast: false,
       hitFlashTimer: 0,
       recoilTilt: 0,
+      shotsFired: 0,
+      paralyseTimer: 0,
+      shockedTimer: 0,
+      consecutiveShockHits: 0,
+      shockDecayTimer: 0,
+      sparkAccum: 0,
       deathTimer: 0,
       deathDebris: [],
       deathFinished: false,
@@ -971,6 +990,7 @@ export class SoulGuardianSystem {
     this.defeatedRuinIds.add(g.ruin.id);
     this.callbacks.onUnregisterTarget(g.entityId);
     this.callbacks.onGuardianDeath();
+    this.callbacks.onRuinDefeated?.(g.ruin);
     this.spawnSoulBurst(
       g.worldX,
       g.worldY + 0.3,
@@ -1034,17 +1054,23 @@ export class SoulGuardianSystem {
     originX: number,
     originZ: number,
   ): void {
-    const coreMat = new THREE.MeshBasicMaterial({ color: g.school.deepHex });
+    g.shotsFired++;
+    const unblockable = g.shotsFired % 4 === 0;
+    const coreColor = unblockable ? '#3a040a' : g.school.deepHex;
+    const haloColor = unblockable ? '#ff3344' : g.school.colorHex;
+    const spriteColor = unblockable ? '#ff9aa4' : g.school.coreHex;
+
+    const coreMat = new THREE.MeshBasicMaterial({ color: coreColor });
     const haloMat = new THREE.MeshBasicMaterial({
-      color: g.school.colorHex,
+      color: haloColor,
       transparent: true,
-      opacity: 0.62,
+      opacity: unblockable ? 0.80 : 0.62,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
     const spriteMat = new THREE.SpriteMaterial({
       map: this.wispTex,
-      color: g.school.coreHex,
+      color: spriteColor,
       transparent: true,
       opacity: 0.92,
       blending: THREE.AdditiveBlending,
@@ -1054,8 +1080,11 @@ export class SoulGuardianSystem {
     grp.add(new THREE.Mesh(this.orbCoreGeo, coreMat));
     grp.add(new THREE.Mesh(this.orbHaloGeo, haloMat));
     const sp = new THREE.Sprite(spriteMat);
-    sp.scale.set(1.42, 1.42, 1);
+    sp.scale.set(unblockable ? 1.78 : 1.42, unblockable ? 1.78 : 1.42, 1);
     grp.add(sp);
+    if (unblockable) {
+      grp.scale.setScalar(1.22);
+    }
     grp.position.set(launchX - originX, launchY, launchZ - originZ);
     this.scene.add(grp);
 
@@ -1079,16 +1108,48 @@ export class SoulGuardianSystem {
       x: launchX,
       y: launchY,
       z: launchZ,
-      vx: dx * ORB_SPEED,
-      vy: dy * ORB_SPEED,
-      vz: dz * ORB_SPEED,
+      vx: dx * (unblockable ? ORB_SPEED * 0.92 : ORB_SPEED),
+      vy: dy * (unblockable ? ORB_SPEED * 0.92 : ORB_SPEED),
+      vz: dz * (unblockable ? ORB_SPEED * 0.92 : ORB_SPEED),
       age: 0,
-      colorHex: g.school.colorHex,
+      colorHex: haloColor,
       schoolType: g.school.id,
+      unblockable,
+      reflected: false,
+      ownerEntityId: g.entityId,
     });
 
-    this.spawnSoulBurst(launchX, launchY, launchZ, 6, g.school.coreHex, 2.8, originX, originZ, 0.72);
+    this.spawnSoulBurst(launchX, launchY, launchZ, unblockable ? 10 : 6, spriteColor, unblockable ? 3.5 : 2.8, originX, originZ, unblockable ? 0.95 : 0.72);
     this.callbacks.onOrbLaunch();
+  }
+
+  /**
+   * Registers a lightning spell hit against a guardian by entityId.
+   * Tracks consecutive hits to trigger Paralysing Surge slowdown (when unlocked)
+   * and returns whether the enemy is currently shocked (for Chain Lightning).
+   */
+  public registerLightningShock(entityId: number, allowParalyse: boolean, paralyseDur: number): { wasShocked: boolean; triggeredParalyse: boolean } {
+    for (const g of this.guardians.values()) {
+      if (g.entityId !== entityId || g.state === 'dead') continue;
+      const wasShocked = g.shockedTimer > 0 || g.paralyseTimer > 0;
+      g.shockedTimer = 1.65;
+      g.shockDecayTimer = 1.8;
+      g.consecutiveShockHits = Math.min(8, g.consecutiveShockHits + 1);
+
+      let triggeredParalyse = false;
+      if (allowParalyse) {
+        const chance = Math.min(0.68, 0.24 + g.consecutiveShockHits * 0.08);
+        const hash = Math.abs(Math.sin((g.consecutiveShockHits * 37.3 + g.damageable.health * 0.71) * 12.9898));
+        if (hash < chance) {
+          g.paralyseTimer = Math.max(g.paralyseTimer, paralyseDur);
+          triggeredParalyse = true;
+          this.callbacks.onEnemyParalysed?.();
+          this.spawnSoulBurst(g.worldX, g.worldY + 0.5, g.worldZ, 10, '#6ce2ff', 4.0, this.lastOriginX, this.lastOriginZ, 0.9);
+        }
+      }
+      return { wasShocked, triggeredParalyse };
+    }
+    return { wasShocked: false, triggeredParalyse: false };
   }
 
   public update(
@@ -1194,22 +1255,43 @@ export class SoulGuardianSystem {
       const bob = Math.sin(elapsed * 2.1 + g.phase) * 0.16;
       const sway = Math.sin(elapsed * 1.35 + g.phase) * 0.08;
 
-      // Hit flash & recoil recovery
+      // Paralysis & shock status timers
+      if (g.shockedTimer > 0) g.shockedTimer = Math.max(0, g.shockedTimer - dt);
+      if (g.shockDecayTimer > 0) {
+        g.shockDecayTimer = Math.max(0, g.shockDecayTimer - dt);
+        if (g.shockDecayTimer <= 0) g.consecutiveShockHits = 0;
+      }
+      const isParalysed = g.paralyseTimer > 0;
+      if (isParalysed) {
+        g.paralyseTimer = Math.max(0, g.paralyseTimer - dt);
+        g.sparkAccum -= dt;
+        if (g.sparkAccum <= 0) {
+          g.sparkAccum = 0.24;
+          this.spawnSoulBurst(g.worldX, g.worldY + 0.35, g.worldZ, 3, '#7ce6ff', 2.4, originX, originZ, 0.55);
+        }
+      }
+      const speedMult = isParalysed ? 0.30 : 1.0;
+      const actionDt = dt * speedMult;
+
+      // Hit flash & paralysis cyan shimmer
       if (g.hitFlashTimer > 0) {
         g.hitFlashTimer = Math.max(0, g.hitFlashTimer - dt);
         const ft = g.hitFlashTimer / 0.14;
         g.armorMat.emissive.set('#ffffff');
         g.armorMat.emissiveIntensity = ft * 1.35;
+      } else if (isParalysed) {
+        g.armorMat.emissive.set('#2fc6f6');
+        g.armorMat.emissiveIntensity = 0.32 + Math.abs(Math.sin(elapsed * 28)) * 0.42;
       } else {
         g.armorMat.emissive.set('#000000');
         g.armorMat.emissiveIntensity = 0;
       }
       g.recoilTilt = THREE.MathUtils.damp(g.recoilTilt, 0, 10, dt);
 
-      // Orbiting rock shards gently swirl
-      g.shardRing.rotation.y += dt * (g.state === 'idle' ? 0.52 : 1.05);
+      // Orbiting rock shards gently swirl (slowed while paralysed)
+      g.shardRing.rotation.y += actionDt * (g.state === 'idle' ? 0.52 : 1.05);
       for (let i = 0; i < g.shardMeshes.length; i++) {
-        g.shardMeshes[i].rotation.x += dt * 0.45;
+        g.shardMeshes[i].rotation.x += actionDt * 0.45;
         g.shardMeshes[i].position.y += Math.sin(elapsed * 2.4 + i + g.phase) * 0.0008;
       }
 
@@ -1220,7 +1302,7 @@ export class SoulGuardianSystem {
       g.rightAura.scale.setScalar(0.84 * auraPulse);
 
       if (g.cooldownTimer > 0) {
-        g.cooldownTimer = Math.max(0, g.cooldownTimer - dt);
+        g.cooldownTimer = Math.max(0, g.cooldownTimer - actionDt);
       }
 
       // State transitions
@@ -1236,7 +1318,7 @@ export class SoulGuardianSystem {
           g.state = 'idle';
           g.wakeDelay = INITIAL_WAKE_DELAY;
         } else {
-          if (g.wakeDelay > 0) g.wakeDelay = Math.max(0, g.wakeDelay - dt);
+          if (g.wakeDelay > 0) g.wakeDelay = Math.max(0, g.wakeDelay - actionDt);
           if (g.wakeDelay <= 0 && g.cooldownTimer <= 0 && distToPlayer <= AGGRO_RANGE) {
             g.state = 'windup';
             g.stateTimer = 0;
@@ -1245,13 +1327,13 @@ export class SoulGuardianSystem {
           }
         }
       } else if (g.state === 'windup') {
-        g.stateTimer += dt;
+        g.stateTimer += actionDt;
         if (g.stateTimer >= WINDUP_DURATION) {
           g.state = 'release';
           g.stateTimer = 0;
         }
       } else if (g.state === 'release') {
-        g.stateTimer += dt;
+        g.stateTimer += actionDt;
         if (!g.firedThisCast && g.stateTimer >= 0.05) {
           g.firedThisCast = true;
           const hand = g.attackHand === 1 ? g.rightHand : g.leftHand;
@@ -1266,19 +1348,18 @@ export class SoulGuardianSystem {
           g.stateTimer = 0;
         }
       } else if (g.state === 'recover') {
-        g.stateTimer += dt;
+        g.stateTimer += actionDt;
         if (g.stateTimer >= RECOVER_DURATION) {
           g.state = 'engaged';
           g.cooldownTimer = ATTACK_COOLDOWN;
         }
       }
 
-      // Position & facing
+      // Position & facing (slowed while paralysed)
       let targetX = g.ruin.x;
       let targetZ = g.ruin.z;
       let targetYaw = g.ruin.rotationY + Math.PI;
       if (g.state !== 'idle' && distToPlayer > 0.5) {
-        // Drift subtly toward player within ruin tether radius
         const ndx = dxP / distToPlayer;
         const ndz = dzP / distToPlayer;
         const tether = Math.min(RUIN_TETHER_RADIUS, Math.max(0, distToPlayer - 5.5) * 0.45);
@@ -1287,16 +1368,17 @@ export class SoulGuardianSystem {
         targetYaw = Math.atan2(dxP, dzP);
       }
 
-      g.worldX = THREE.MathUtils.damp(g.worldX, targetX, g.state === 'idle' ? 1.8 : 2.6, dt);
-      g.worldZ = THREE.MathUtils.damp(g.worldZ, targetZ, g.state === 'idle' ? 1.8 : 2.6, dt);
+      g.worldX = THREE.MathUtils.damp(g.worldX, targetX, (g.state === 'idle' ? 1.8 : 2.6) * speedMult, dt);
+      g.worldZ = THREE.MathUtils.damp(g.worldZ, targetZ, (g.state === 'idle' ? 1.8 : 2.6) * speedMult, dt);
       g.worldY = g.ruin.platformY + 1.58 + bob;
 
       let yawDiff = targetYaw - g.yaw;
       while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
       while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
-      g.yaw += yawDiff * (1 - Math.exp(-(g.state === 'idle' ? 1.6 : 5.2) * dt));
+      g.yaw += yawDiff * (1 - Math.exp(-(g.state === 'idle' ? 1.6 : 5.2) * actionDt));
 
-      g.root.position.set(g.worldX - originX, g.worldY, g.worldZ - originZ);
+      const jitterX = isParalysed ? Math.sin(elapsed * 65 + g.phase) * 0.06 : 0;
+      g.root.position.set(g.worldX - originX + jitterX, g.worldY, g.worldZ - originZ);
       g.root.rotation.y = g.yaw;
 
       // Pose hands, torso, and charging orb
@@ -1382,18 +1464,78 @@ export class SoulGuardianSystem {
       const pulse = 0.92 + Math.sin(elapsed * 18 + i) * 0.14;
       o.group.scale.setScalar(pulse);
 
-      // Hit player check (-15 HP)
+      // Hit player check (or reflected orb hitting Soul Guardians!)
       let remove = o.age >= ORB_MAX_LIFE;
-      if (!remove && combatActive) {
+      if (!remove && o.reflected) {
+        for (const g of this.guardians.values()) {
+          if (g.state === 'dead') continue;
+          const dx = o.x - g.worldX;
+          const dy = o.y - (g.worldY + 0.15);
+          const dz = o.z - g.worldZ;
+          if (dx * dx + dy * dy + dz * dz <= 1.55 * 1.55) {
+            remove = true;
+            g.damageable.takeDamage({
+              amount: 75,
+              kind: 'lightning',
+              hitX: o.x,
+              hitY: o.y,
+              hitZ: o.z,
+              dirX: o.vx / Math.max(1, ORB_SPEED),
+              dirY: 0.15,
+              dirZ: o.vz / Math.max(1, ORB_SPEED),
+            });
+            this.spawnSoulBurst(o.x, o.y, o.z, 14, '#ffe88a', 5.4, originX, originZ, 1.25);
+            break;
+          }
+        }
+      } else if (!remove && combatActive) {
         const dx = o.x - playerGX;
         const dy = o.y - (playerGY - 0.55);
         const dz = o.z - playerGZ;
         if (dx * dx + dy * dy + dz * dz <= ORB_HIT_RADIUS * ORB_HIT_RADIUS) {
-          remove = true;
           const hLen = Math.hypot(o.vx, o.vz) || 1;
-          this.callbacks.onDamagePlayer(ORB_PLAYER_DAMAGE, o.vx / hLen, o.vz / hLen);
-          this.callbacks.onPlayerImpact();
-          this.spawnSoulBurst(o.x, o.y, o.z, 10, o.colorHex, 4.6, originX, originZ, 1.0);
+          const dmg = o.unblockable ? 24 : ORB_PLAYER_DAMAGE;
+          const outcome = this.callbacks.onDamagePlayer(dmg, o.vx / hLen, o.vz / hLen, o.unblockable);
+
+          if (outcome === 'parried') {
+            // Reflect orb straight back toward its owning guardian!
+            o.reflected = true;
+            o.age = 0;
+            o.colorHex = '#ffe07a';
+            o.coreMat.color.set('#fff9dc');
+            o.haloMat.color.set('#f5b82e');
+            o.spriteMat.color.set('#fff0a6');
+            let tx = o.x - o.vx;
+            let ty = o.y - o.vy;
+            let tz = o.z - o.vz;
+            for (const g of this.guardians.values()) {
+              if (g.entityId === o.ownerEntityId && g.state !== 'dead') {
+                tx = g.worldX;
+                ty = g.worldY + 0.2;
+                tz = g.worldZ;
+                break;
+              }
+            }
+            let rdx = tx - o.x;
+            let rdy = ty - o.y;
+            let rdz = tz - o.z;
+            const rLen = Math.hypot(rdx, rdy, rdz) || 1;
+            rdx /= rLen;
+            rdy /= rLen;
+            rdz /= rLen;
+            const reflectSpeed = ORB_SPEED * 1.95;
+            o.vx = rdx * reflectSpeed;
+            o.vy = rdy * reflectSpeed;
+            o.vz = rdz * reflectSpeed;
+            this.spawnSoulBurst(o.x, o.y, o.z, 12, '#ffe88a', 5.2, originX, originZ, 1.15);
+          } else if (outcome === 'blocked') {
+            remove = true;
+            this.spawnSoulBurst(o.x, o.y, o.z, 10, '#f5c768', 4.6, originX, originZ, 1.0);
+          } else {
+            remove = true;
+            this.callbacks.onPlayerImpact();
+            this.spawnSoulBurst(o.x, o.y, o.z, 10, o.colorHex, 4.6, originX, originZ, 1.0);
+          }
         }
       }
 

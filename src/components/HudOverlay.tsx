@@ -6,9 +6,16 @@ interface HudOverlayProps {
   muted: boolean;
   onToggleMute: () => void;
   onPause: () => void;
+  onInteract: () => void;
 }
 
-export function HudOverlay({ hud, muted, onToggleMute, onPause }: HudOverlayProps) {
+export function HudOverlay({
+  hud,
+  muted,
+  onToggleMute,
+  onPause,
+  onInteract,
+}: HudOverlayProps) {
   const lifePct = Math.max(0, Math.min(100, (hud.life / hud.maxLife) * 100));
   const manaPct = Math.max(0, Math.min(100, (hud.mana / hud.maxMana) * 100));
 
@@ -18,14 +25,16 @@ export function HudOverlay({ hud, muted, onToggleMute, onPause }: HudOverlayProp
       <div className="pointer-events-none fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2">
         <div
           className={`h-2 w-2 rounded-full border transition-transform duration-100 ${
-            hud.isCasting
-              ? 'scale-125 border-white/95 bg-[#6be0ff]'
-              : 'border-[#16222a]/55 bg-white/80'
+            hud.isBlocking
+              ? 'scale-125 border-[#fff0a6] bg-[#f5b82e]'
+              : hud.isCasting
+                ? 'scale-125 border-white/95 bg-[#6be0ff]'
+                : 'border-[#16222a]/55 bg-white/80'
           }`}
         />
       </div>
 
-      {/* Transient "+1 log" pickup notification (no inventory panel) */}
+      {/* Transient "+1 log" / chamber notification */}
       {hud.logToastText && (
         <div
           key={hud.logToastSeq}
@@ -33,6 +42,22 @@ export function HudOverlay({ hud, muted, onToggleMute, onPause }: HudOverlayProp
         >
           {hud.logToastText}
         </div>
+      )}
+
+      {/* Contextual interact button/prompt when inside secret chamber near bed, chest, or crystal */}
+      {hud.interactPrompt && (
+        <button
+          type="button"
+          onClick={onInteract}
+          className="pointer-events-auto fixed bottom-36 left-1/2 flex -translate-x-1/2 cursor-pointer items-center gap-2 rounded-lg border border-[#f5d080]/65 bg-[#132029]/90 px-4 py-2 text-sm font-medium text-[#fff4d6] shadow-[0_6px_18px_rgba(6,12,18,0.48)] transition-transform hover:scale-105 hover:bg-[#1c2e3b]/95 active:scale-95"
+        >
+          {hud.interactKey && (
+            <span className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#f5d080]/70 bg-[#f5c768]/20 text-xs font-bold text-[#ffe29e]">
+              {hud.interactKey}
+            </span>
+          )}
+          <span>{hud.interactPrompt}</span>
+        </button>
       )}
 
       {/* Top row: Life & Mana bars cleanly anchored top-left (no numbers), Mute/Pause top-right */}
@@ -96,6 +121,51 @@ export function HudOverlay({ hud, muted, onToggleMute, onPause }: HudOverlayProp
               />
             </div>
           </div>
+
+          {hud.shieldUnlocked && (
+            <div
+              className="pointer-events-none mt-0.5 flex items-center justify-between gap-2 rounded border border-white/14 bg-[#0b1318]/90 px-2.5 py-1"
+              aria-label="Equipped hand spells"
+            >
+              <div className="flex items-center gap-1.5" aria-label={`Off Hand: ${hud.offHandSpell}`}>
+                <svg viewBox="0 0 28 28" className="h-3.5 w-3.5 text-[#a8bcc6]" fill="none" aria-hidden="true">
+                  <path
+                    d="M9 14V7.5a1.5 1.5 0 0 1 3 0V12m0-5.5a1.5 1.5 0 0 1 3 0V12m0-4.5a1.5 1.5 0 0 1 3 0V13m0-3a1.5 1.5 0 0 1 3 0v6.5c0 4.2-2.7 7-6.5 7H12c-3.1 0-5.5-2.1-6.6-5.2L3.8 14a1.6 1.6 0 0 1 2.9-1.2L9 16"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+                {hud.offHandSpell === 'shield' ? (
+                  <svg viewBox="0 0 24 24" className="h-3.5 w-3.5" fill="#f5b82e" aria-hidden="true">
+                    <path d="M12 2L4 5.6V11.2C4 16.5 7.4 20.8 12 22.5C16.6 20.8 20 16.5 20 11.2V5.6L12 2Z" stroke="#fff0a6" strokeWidth="1" />
+                  </svg>
+                ) : (
+                  <svg viewBox="0 0 24 24" className="h-3.5 w-3.5" fill="#2fc6f6" aria-hidden="true">
+                    <path d="M13.5 2L5.5 13H11.5L10.2 22L18.5 10.6H12.5L13.5 2Z" stroke="#9beeff" strokeWidth="1" />
+                  </svg>
+                )}
+              </div>
+
+              <span className="h-3 w-px bg-white/18" aria-hidden="true" />
+
+              <div className="flex items-center gap-1.5" aria-label="Main Hand: shock">
+                <svg viewBox="0 0 24 24" className="h-3.5 w-3.5" fill="#2fc6f6" aria-hidden="true">
+                  <path d="M13.5 2L5.5 13H11.5L10.2 22L18.5 10.6H12.5L13.5 2Z" stroke="#9beeff" strokeWidth="1" />
+                </svg>
+                <svg viewBox="0 0 28 28" className="h-3.5 w-3.5 -scale-x-100 text-[#a8bcc6]" fill="none" aria-hidden="true">
+                  <path
+                    d="M9 14V7.5a1.5 1.5 0 0 1 3 0V12m0-5.5a1.5 1.5 0 0 1 3 0V12m0-4.5a1.5 1.5 0 0 1 3 0V13m0-3a1.5 1.5 0 0 1 3 0v6.5c0 4.2-2.7 7-6.5 7H12c-3.1 0-5.5-2.1-6.6-5.2L3.8 14a1.6 1.6 0 0 1 2.9-1.2L9 16"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="pointer-events-auto flex items-center gap-2">

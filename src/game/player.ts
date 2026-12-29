@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { getLakesNearBounds } from './lakes';
 import { sampleBaseHeightOnly, sampleTerrainFull } from './terrainMath';
+import { ChamberFloorResult } from './structures/secretChamber';
 import { LakeBasin, SEA_LEVEL, SolidCollider } from './types';
 
 export const EYE_HEIGHT = 1.7;
@@ -112,6 +113,7 @@ export class PlayerController {
   public isSliding = false;
   public pointerLocked = false;
   public wantsCast = false;
+  public wantsBlock = false;
 
   public yaw = 0;
   public pitch = -0.05;
@@ -135,6 +137,7 @@ export class PlayerController {
   private touchSprint = false;
   private touchJumpHeld = false;
   private touchAction = false;
+  private touchBlock = false;
   private rightMouseHeld = false;
 
   private dragging = false;
@@ -182,6 +185,10 @@ export class PlayerController {
     this.touchAction = active;
   }
 
+  public setTouchBlock(active: boolean): void {
+    this.touchBlock = active;
+  }
+
   public attach(domElement: HTMLElement): void {
     this.domElement = domElement;
     window.addEventListener('keydown', this.handleKeyDown);
@@ -225,6 +232,7 @@ export class PlayerController {
       this.touchSprint = false;
       this.touchJumpHeld = false;
       this.touchAction = false;
+      this.touchBlock = false;
       this.touchMoveX = 0;
       this.touchMoveZ = 0;
       this.touchLookId = null;
@@ -232,6 +240,7 @@ export class PlayerController {
       this.sprinting = false;
       this.isMoving = false;
       this.wantsCast = false;
+      this.wantsBlock = false;
     }
   }
 
@@ -255,14 +264,27 @@ export class PlayerController {
     }
   }
 
-  public teleport(x: number, z: number, seedHash: number, yaw = 0, pitch = -0.05): void {
+  public teleport(
+    x: number,
+    z: number,
+    seedHash: number,
+    yaw = 0,
+    pitch = -0.05,
+    overrideFloorY?: number,
+  ): void {
     const sample = sampleTerrainFull(x, z, seedHash);
-    const surfaceY = Math.max(sample.height, sample.waterLevel ?? SEA_LEVEL);
+    const surfaceY =
+      overrideFloorY !== undefined
+        ? overrideFloorY
+        : Math.max(sample.height, sample.waterLevel ?? SEA_LEVEL);
     this.globalX = x;
     this.globalZ = z;
-    this.groundY = sample.height;
-    this.waterY = sample.waterLevel;
-    this.inWater = sample.waterLevel !== null && sample.height < sample.waterLevel - 0.15;
+    this.groundY = overrideFloorY !== undefined ? overrideFloorY : sample.height;
+    this.waterY = overrideFloorY !== undefined ? null : sample.waterLevel;
+    this.inWater =
+      overrideFloorY === undefined &&
+      sample.waterLevel !== null &&
+      sample.height < sample.waterLevel - 0.15;
     this.globalY = surfaceY + EYE_HEIGHT;
     this.verticalVel = 0;
     this.slideVelX = 0;
@@ -294,6 +316,7 @@ export class PlayerController {
     colliders?: readonly SolidCollider[],
     colliderCount = 0,
     getSupportFloorY?: (gx: number, gz: number, feetY: number) => number | null,
+    getChamberFloor?: (gx: number, gz: number, feetY: number, radius: number) => ChamberFloorResult | null,
   ): void {
     this.lastLookDeltaYaw = 0;
     this.lastLookDeltaPitch = 0;
@@ -318,6 +341,8 @@ export class PlayerController {
 
     // Right-click OR Touch Action button channels the wizard's lightning attack
     this.wantsCast = this.rightMouseHeld || this.touchAction;
+    // Q OR Touch Shield button raises the yellow arcane Shield Spell (Off Hand)
+    this.wantsBlock = this.keys.has('KeyQ') || this.touchBlock;
 
     // Fetch local lakes once per physics step so slope probes stay fast & consistent
     const probePad = 14;
@@ -338,9 +363,16 @@ export class PlayerController {
         ? curSurfaceWater - 0.55
         : this._curSlope.height;
     const feetY = this.globalY - EYE_HEIGHT;
+    const curChamber = getChamberFloor
+      ? getChamberFloor(this.globalX, this.globalZ, feetY, PLAYER_RADIUS)
+      : null;
     const curSupportY = getSupportFloorY ? getSupportFloorY(this.globalX, this.globalZ, feetY) : null;
-    const onSupportNow = curSupportY !== null && curSupportY >= curFloor - 0.05;
-    if (onSupportNow && curSupportY !== null) {
+    const onSupportNow =
+      curChamber !== null ||
+      (curSupportY !== null && curSupportY >= curFloor - 0.05);
+    if (curChamber) {
+      curFloor = curChamber.floorY;
+    } else if (onSupportNow && curSupportY !== null) {
       curFloor = curSupportY;
     }
 
@@ -545,6 +577,15 @@ export class PlayerController {
       }
     }
 
+    // Enforce underground staircase & secret chamber wall containment cleanly
+    const candChamber = getChamberFloor
+      ? getChamberFloor(candX, candZ, feetY, PLAYER_RADIUS)
+      : null;
+    if (candChamber && candChamber.didClamp) {
+      candX = candChamber.clampedX;
+      candZ = candChamber.clampedZ;
+    }
+
     this.globalX = candX;
     this.globalZ = candZ;
 
@@ -559,8 +600,16 @@ export class PlayerController {
         ? surfaceWater - 0.55
         : this._finalSlope.height;
 
+    const finalChamber = getChamberFloor
+      ? getChamberFloor(this.globalX, this.globalZ, feetY, PLAYER_RADIUS)
+      : null;
+
     let onStone = false;
-    if (getSupportFloorY) {
+    if (finalChamber && finalChamber.forceFloor) {
+      standingFloor = finalChamber.floorY;
+      this.groundY = finalChamber.floorY;
+      onStone = true;
+    } else if (getSupportFloorY) {
       const stoneTopY = getSupportFloorY(this.globalX, this.globalZ, feetY);
       if (stoneTopY !== null && stoneTopY > standingFloor) {
         standingFloor = stoneTopY;
@@ -572,7 +621,8 @@ export class PlayerController {
       !onStone &&
       this._finalSlope.waterLevel !== null &&
       this._finalSlope.height < surfaceWater - 0.25;
-    const steepUnderfoot = !onStone && !this.inWater && this._finalSlope.normalY < SLIDE_START_COS;
+    const steepUnderfoot =
+      !onStone && !this.inWater && this._finalSlope.normalY < SLIDE_START_COS;
 
     const targetEyeY = standingFloor + EYE_HEIGHT;
 
@@ -728,6 +778,7 @@ export class PlayerController {
     this.dragging = false;
     this.rightMouseHeld = false;
     this.touchAction = false;
+    this.touchBlock = false;
     this.touchSprint = false;
     this.touchJumpHeld = false;
     this.touchMoveX = 0;

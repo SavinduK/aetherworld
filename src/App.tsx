@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { HudOverlay } from './components/HudOverlay';
 import { PauseModal } from './components/PauseModal';
+import { SkillTreeModal } from './components/SkillTreeModal';
 import { TitleOverlay } from './components/TitleOverlay';
 import { TouchControls } from './components/TouchControls';
 import { TerrainEngine } from './game/engine';
+import { OffHandSpell, SkillNodeId, SkillTreeSnapshot } from './game/skills/skillTree';
 import { GameHudState, GameMode } from './game/types';
 
 const INITIAL_HUD: GameHudState = {
@@ -18,6 +20,23 @@ const INITIAL_HUD: GameHudState = {
   pointerLocked: false,
   logToastSeq: 0,
   logToastText: null,
+  interactPrompt: null,
+  interactKey: null,
+  xp: 0,
+  shieldUnlocked: false,
+  isBlocking: false,
+  mainHandSpell: 'shock',
+  offHandSpell: 'shock',
+};
+
+const INITIAL_SKILLS: SkillTreeSnapshot = {
+  xp: 0,
+  totalXpEarned: 0,
+  unlocked: ['shock_base'],
+  yellowRuinCleared: false,
+  crystalTouched: false,
+  mainHand: 'shock',
+  offHand: 'shock',
 };
 
 export default function App() {
@@ -26,6 +45,8 @@ export default function App() {
 
   const [mode, setMode] = useState<GameMode>('title');
   const [hud, setHud] = useState<GameHudState>(INITIAL_HUD);
+  const [skills, setSkills] = useState<SkillTreeSnapshot>(INITIAL_SKILLS);
+  const [shieldJustUnlocked, setShieldJustUnlocked] = useState(false);
   const [muted, setMuted] = useState(false);
   const [contextLost, setContextLost] = useState(false);
 
@@ -38,6 +59,12 @@ export default function App() {
       onHudUpdate: (state) => setHud(state),
       onModeChange: (nextMode) => setMode(nextMode),
       onContextLost: (lost) => setContextLost(lost),
+      onSkillUpdate: (snap, justUnlocked) => {
+        setSkills(snap);
+        if (justUnlocked) {
+          setShieldJustUnlocked(true);
+        }
+      },
     });
     engineRef.current = engine;
 
@@ -57,6 +84,17 @@ export default function App() {
 
       if (e.code === 'Escape' && mode === 'playing') {
         engineRef.current?.setMode('paused');
+        return;
+      }
+
+      if (e.code === 'Escape' && mode === 'skilltree') {
+        setShieldJustUnlocked(false);
+        engineRef.current?.resumeExploration();
+        return;
+      }
+
+      if (e.code === 'KeyE' && !e.repeat && mode === 'playing') {
+        engineRef.current?.interact();
       }
     };
 
@@ -86,6 +124,10 @@ export default function App() {
     setMuted(engineRef.current.toggleMute());
   }, []);
 
+  const handleInteract = useCallback(() => {
+    engineRef.current?.interact();
+  }, []);
+
   const handleTouchMove = useCallback((x: number, z: number) => {
     engineRef.current?.setTouchMove(x, z);
   }, []);
@@ -100,6 +142,23 @@ export default function App() {
 
   const handleTouchAction = useCallback((active: boolean) => {
     engineRef.current?.setTouchAction(active);
+  }, []);
+
+  const handleTouchBlock = useCallback((active: boolean) => {
+    engineRef.current?.setTouchBlock(active);
+  }, []);
+
+  const handleUnlockSkill = useCallback((id: SkillNodeId): boolean => {
+    return engineRef.current?.unlockSkill(id) ?? false;
+  }, []);
+
+  const handleSetOffHand = useCallback((spell: OffHandSpell) => {
+    engineRef.current?.setOffHandSpell(spell);
+  }, []);
+
+  const handleCloseSkillTree = useCallback(() => {
+    setShieldJustUnlocked(false);
+    engineRef.current?.resumeExploration();
   }, []);
 
   return (
@@ -129,20 +188,35 @@ export default function App() {
             muted={muted}
             onToggleMute={handleToggleMute}
             onPause={handlePause}
+            onInteract={handleInteract}
           />
           <TouchControls
             manaExhausted={hud.manaExhausted}
             isCasting={hud.isCasting}
+            shieldUnlocked={hud.shieldUnlocked}
+            offHandSpell={hud.offHandSpell}
+            isBlocking={hud.isBlocking}
             onMoveChange={handleTouchMove}
             onSprintChange={handleTouchSprint}
             onJumpChange={handleTouchJump}
             onActionChange={handleTouchAction}
+            onBlockChange={handleTouchBlock}
           />
         </>
       )}
 
       {mode === 'paused' && (
         <PauseModal onResume={handleResume} onResetSpawn={handleResetSpawn} />
+      )}
+
+      {mode === 'skilltree' && (
+        <SkillTreeModal
+          snapshot={skills}
+          shieldJustUnlocked={shieldJustUnlocked}
+          onUnlock={handleUnlockSkill}
+          onSetOffHand={handleSetOffHand}
+          onClose={handleCloseSkillTree}
+        />
       )}
     </div>
   );

@@ -33,7 +33,7 @@ export function PauseModal({ onResume, onResetSpawn }: PauseModalProps) {
         </div>
 
         <div className="mt-6 border-t border-white/10 pt-4 text-center text-xs leading-relaxed text-[#a8bcc6]">
-          WASD / Arrows Move · Shift Run · Right Click / Cast Lightning · Space Jump
+          WASD / Arrows Move · Shift Run · Right Click Cast · Q Shield · Space Jump · E Interact
         </div>
       </div>
     </div>

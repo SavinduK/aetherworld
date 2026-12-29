@@ -309,11 +309,14 @@ function buildGrassTuftGeo(): THREE.BufferGeometry {
 interface LoadedRuinInstance {
   data: MagicRuinData;
   group: THREE.Group;
+  portalRing: THREE.Mesh;
+  portalRingMat: THREE.MeshBasicMaterial;
   localGeos: THREE.BufferGeometry[];
   circleMat: THREE.MeshStandardMaterial;
   runeMats: THREE.MeshStandardMaterial[];
   baseEmissive: number;
   phase: number;
+  unlocked: boolean;
 }
 
 /**
@@ -333,6 +336,8 @@ export class MagicRuinRenderer {
   private readonly circleTexCache = new Map<MagicTypeId, CircleTextureSet>();
   private readonly runeTexCache = new Map<string, RunePanelTextureSet>();
   private readonly loaded = new Map<number, LoadedRuinInstance>();
+
+  private readonly unlockedRuinIds = new Set<number>();
 
   private seedHash: number;
   private lastScanX = Number.NaN;
@@ -401,9 +406,23 @@ export class MagicRuinRenderer {
 
   public resetSeed(seedHash: number): void {
     this.seedHash = seedHash;
+    this.unlockedRuinIds.clear();
     this.clearLoaded();
     this.lastScanX = Number.NaN;
     this.lastScanZ = Number.NaN;
+  }
+
+  public unlockRuin(ruinId: number): void {
+    this.unlockedRuinIds.add(ruinId);
+    const inst = this.loaded.get(ruinId);
+    if (inst) {
+      inst.unlocked = true;
+      inst.portalRing.visible = true;
+    }
+  }
+
+  public isRuinUnlocked(ruinId: number): boolean {
+    return this.unlockedRuinIds.has(ruinId);
   }
 
   private clearLoaded(): void {
@@ -411,6 +430,7 @@ export class MagicRuinRenderer {
       this.scene.remove(inst.group);
       for (const g of inst.localGeos) g.dispose();
       inst.circleMat.dispose();
+      inst.portalRingMat.dispose();
       for (const m of inst.runeMats) m.dispose();
     }
     this.loaded.clear();
@@ -427,9 +447,11 @@ export class MagicRuinRenderer {
     group.position.set(data.x - originX, 0, data.z - originZ);
 
     // -------------------------------------------------------------------------
-    // 1. Stone dais foundation + glowing magic circle floor disc
+    // 1. Solid stone dais foundation + intact magic circle disc + subtle unlocked center ring
     // -------------------------------------------------------------------------
+    const isUnlocked = this.unlockedRuinIds.has(data.id);
     const foundationDepth = data.platformFoundationDepth;
+
     const baseGeo = new THREE.CylinderGeometry(
       RUIN_INNER_RADIUS + 0.48,
       RUIN_INNER_RADIUS + 0.92,
@@ -446,7 +468,6 @@ export class MagicRuinRenderer {
 
     const discGeo = new THREE.CircleGeometry(RUIN_INNER_RADIUS, 48);
     discGeo.rotateX(-Math.PI / 2);
-    // Align circle sigil facing ruin forward direction
     discGeo.rotateY(data.rotationY);
     localGeos.push(discGeo);
 
@@ -467,6 +488,23 @@ export class MagicRuinRenderer {
     discMesh.position.y = data.platformY + 0.012;
     discMesh.receiveShadow = true;
     group.add(discMesh);
+
+    // Subtle pulsing school-colored portal ring revealed after guardian defeat (signals Enter)
+    const portalRingGeo = new THREE.RingGeometry(1.05, 1.38, 36);
+    portalRingGeo.rotateX(-Math.PI / 2);
+    localGeos.push(portalRingGeo);
+    const portalRingMat = new THREE.MeshBasicMaterial({
+      color: def.coreHex,
+      transparent: true,
+      opacity: 0.65,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const portalRing = new THREE.Mesh(portalRingGeo, portalRingMat);
+    portalRing.position.y = data.platformY + 0.038;
+    portalRing.visible = isUnlocked;
+    group.add(portalRing);
 
     // -------------------------------------------------------------------------
     // 2. Curved outer curb ring stone blocks (each anchored down to local slope)
@@ -586,11 +624,14 @@ export class MagicRuinRenderer {
     return {
       data,
       group,
+      portalRing,
+      portalRingMat,
       localGeos,
       circleMat,
       runeMats,
       baseEmissive: def.emissiveIntensity,
       phase: (data.id % 628) * 0.01,
+      unlocked: isUnlocked,
     };
   }
 
@@ -851,6 +892,7 @@ export class MagicRuinRenderer {
     playerGZ: number,
     originX: number,
     originZ: number,
+    dt = 0.016,
   ): void {
     const movedFar =
       Number.isNaN(this.lastScanX) ||
@@ -880,6 +922,7 @@ export class MagicRuinRenderer {
           this.scene.remove(inst.group);
           for (const g of inst.localGeos) g.dispose();
           inst.circleMat.dispose();
+          inst.portalRingMat.dispose();
           for (const m of inst.runeMats) m.dispose();
           this.loaded.delete(id);
         }
@@ -894,12 +937,17 @@ export class MagicRuinRenderer {
       }
     }
 
-    // Subtle organic breathing glow on magic circles & carved pillar runes
+    // Subtle organic breathing glow on magic circles, carved pillar runes & unlocked portal ring
     for (const inst of this.loaded.values()) {
       const pulse = 0.88 + 0.16 * Math.sin(elapsed * 1.65 + inst.phase);
       inst.circleMat.emissiveIntensity = inst.baseEmissive * pulse;
       for (let i = 0; i < inst.runeMats.length; i++) {
         inst.runeMats[i].emissiveIntensity = inst.baseEmissive * 1.12 * pulse;
+      }
+      if (inst.unlocked) {
+        const rp = 0.5 + 0.5 * Math.sin(elapsed * 3.1 + inst.phase);
+        inst.portalRing.scale.setScalar(0.92 + rp * 0.16);
+        inst.portalRingMat.opacity = 0.34 + rp * 0.42;
       }
     }
   }

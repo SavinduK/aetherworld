@@ -1,5 +1,9 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 
 export interface RenderRig {
   renderer: THREE.WebGLRenderer;
@@ -22,6 +26,20 @@ export interface RenderRig {
     dt: number,
   ) => void;
   updateFogForRadius: (loadRadiusChunks: number) => { near: number; far: number };
+  updateUndergroundAtmosphere: (undergroundFactor: number) => void;
+  renderFrame: () => void;
+  setRuinHoles: (
+    holes: ReadonlyArray<{
+      localX: number;
+      localZ: number;
+      cosRotY: number;
+      sinRotY: number;
+      halfW: number;
+      zNear: number;
+      zFar: number;
+      minY: number;
+    }>,
+  ) => void;
   resize: (width: number, height: number) => void;
   dispose: () => void;
 }
@@ -260,11 +278,16 @@ export function createRenderRig(container: HTMLElement): RenderRig {
 
   const scene = new THREE.Scene();
   const fogColor = new THREE.Color('#cce2f0');
+  const chamberFogColor = new THREE.Color('#131928');
+  let outdoorFogNear = 460;
+  let outdoorFogFar = 880;
+  let currentUnderground = 0;
+
   scene.background = fogColor.clone();
   // Distant-only fog — zero pale haze on nearby or midground ground
-  scene.fog = new THREE.Fog(fogColor.clone(), 460, 880);
+  scene.fog = new THREE.Fog(fogColor.clone(), outdoorFogNear, outdoorFogFar);
 
-  // Low-intensity studio environment strictly so metallic gold cuffs catch glint without washing out terrain
+  // Low-intensity studio environment strictly so metallic gold cuffs/iron bands catch glint without washing out terrain
   const pmrem = new THREE.PMREMGenerator(renderer);
   const envTex = pmrem.fromScene(new RoomEnvironment(), 0.06).texture;
   scene.environment = envTex;
@@ -273,6 +296,38 @@ export function createRenderRig(container: HTMLElement): RenderRig {
 
   const camera = new THREE.PerspectiveCamera(62, width / height, 0.06, 5000);
   scene.add(camera);
+
+  // Lightweight half-resolution bloom composer for glowing crystals, runes & spells (skipped on software WebGL)
+  let composer: EffectComposer | null = null;
+  let bloomPass: UnrealBloomPass | null = null;
+  let composerRT: THREE.WebGLRenderTarget | null = null;
+
+  if (!isSoftwareGl) {
+    const dpr = renderer.getPixelRatio();
+    const rtWidth = Math.max(1, Math.floor(width * dpr));
+    const rtHeight = Math.max(1, Math.floor(height * dpr));
+    composerRT = new THREE.WebGLRenderTarget(rtWidth, rtHeight, {
+      type: THREE.HalfFloatType,
+      samples: renderer.capabilities.isWebGL2 && !isMobile ? 4 : 0,
+    });
+    composer = new EffectComposer(renderer, composerRT);
+    composer.setPixelRatio(dpr);
+    composer.setSize(width, height);
+    composer.addPass(new RenderPass(scene, camera));
+
+    const bloomScale = isMobile ? 0.38 : 0.5;
+    bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(
+        Math.max(1, Math.floor(width * bloomScale)),
+        Math.max(1, Math.floor(height * bloomScale)),
+      ),
+      0.18, // subtle outdoor strength (ramps smoothly to 0.44 underground)
+      0.42, // soft tight glow radius
+      1.02, // strictly glowing emissives (>1.0 linear) so stone/sky never wash out
+    );
+    composer.addPass(bloomPass);
+    composer.addPass(new OutputPass());
+  }
 
   // Warm golden afternoon sun (aligned with snow shadow bias in biomes.ts)
   const sunDir = new THREE.Vector3(0.62, 0.56, 0.54).normalize();
@@ -316,6 +371,15 @@ export function createRenderRig(container: HTMLElement): RenderRig {
   scene.add(skyMesh);
 
   // Smooth vertex-colored terrain material with subtle seamless procedural grain & micro-bump
+  const MAX_RUIN_HOLES = 8;
+  const holeCountUniform = { value: 0 };
+  const holeCenterUniform = {
+    value: Array.from({ length: MAX_RUIN_HOLES }, () => new THREE.Vector4(0, 0, 1, 0)),
+  };
+  const holeBoundsUniform = {
+    value: Array.from({ length: MAX_RUIN_HOLES }, () => new THREE.Vector4(0, 0, 0, -999)),
+  };
+
   const { detailMap, bumpMap } = createTerrainDetailTextures(renderer.capabilities.getMaxAnisotropy());
   const terrainMaterial = new THREE.MeshStandardMaterial({
     vertexColors: true,
@@ -327,6 +391,64 @@ export function createRenderRig(container: HTMLElement): RenderRig {
     metalness: 0.0,
     side: THREE.FrontSide,
   });
+
+  terrainMaterial.onBeforeCompile = (shader) => {
+    shader.uniforms.uRuinHoleCount = holeCountUniform;
+    shader.uniforms.uRuinHoleCenter = holeCenterUniform;
+    shader.uniforms.uRuinHoleBounds = holeBoundsUniform;
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        varying vec3 vTerrainWorldPos;`,
+      )
+      .replace(
+        '#include <project_vertex>',
+        `#include <project_vertex>
+        vTerrainWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`,
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        uniform int uRuinHoleCount;
+        uniform vec4 uRuinHoleCenter[${MAX_RUIN_HOLES}];
+        uniform vec4 uRuinHoleBounds[${MAX_RUIN_HOLES}];
+        varying vec3 vTerrainWorldPos;`,
+      )
+      .replace(
+        '#include <clipping_planes_fragment>',
+        `#include <clipping_planes_fragment>
+        if (uRuinHoleCount > 0) {
+          for (int i = 0; i < ${MAX_RUIN_HOLES}; i++) {
+            if (i >= uRuinHoleCount) break;
+            vec4 c = uRuinHoleCenter[i];
+            vec4 b = uRuinHoleBounds[i];
+            if (vTerrainWorldPos.y >= b.w) {
+              float dx = vTerrainWorldPos.x - c.x;
+              float dz = vTerrainWorldPos.z - c.y;
+              float lx = dx * c.z - dz * c.w;
+              float lz = dx * c.w + dz * c.z;
+              if (abs(lx) <= b.x && lz <= b.y && lz >= b.z) {
+                discard;
+              }
+            }
+          }
+        }`,
+      );
+  };
+
+  const setRuinHoles: RenderRig['setRuinHoles'] = (holes) => {
+    const n = Math.min(MAX_RUIN_HOLES, holes.length);
+    holeCountUniform.value = n;
+    for (let i = 0; i < n; i++) {
+      const h = holes[i];
+      holeCenterUniform.value[i].set(h.localX, h.localZ, h.cosRotY, h.sinRotY);
+      holeBoundsUniform.value[i].set(h.halfW, h.zNear, h.zFar, h.minY);
+    }
+  };
 
   const updateSunFollow = (localX: number, localY: number, localZ: number): void => {
     const snap = isMobile ? 4 : 2;
@@ -362,25 +484,67 @@ export function createRenderRig(container: HTMLElement): RenderRig {
   const updateFogForRadius = (loadRadiusChunks: number): { near: number; far: number } => {
     const worldRadius = loadRadiusChunks * 128;
     // Start fog well beyond midpoint so nearby and midground terrain stay vivid & haze-free
-    const near = Math.max(400, worldRadius * 0.64);
-    const far = Math.max(760, worldRadius * 1.16);
-    if (scene.fog instanceof THREE.Fog) {
-      scene.fog.near = near;
-      scene.fog.far = far;
+    outdoorFogNear = Math.max(400, worldRadius * 0.64);
+    outdoorFogFar = Math.max(760, worldRadius * 1.16);
+    if (scene.fog instanceof THREE.Fog && currentUnderground < 0.02) {
+      scene.fog.near = outdoorFogNear;
+      scene.fog.far = outdoorFogFar;
     }
-    return { near, far };
+    return { near: outdoorFogNear, far: outdoorFogFar };
+  };
+
+  const updateUndergroundAtmosphere = (ug: number): void => {
+    const t = Math.max(0, Math.min(1, ug));
+    currentUnderground = t;
+
+    // Blend sky background & fog smoothly between sunlit outdoors and dark-navy sanctuary
+    if (scene.background instanceof THREE.Color) {
+      scene.background.lerpColors(fogColor, chamberFogColor, t);
+    }
+    if (scene.fog instanceof THREE.Fog) {
+      scene.fog.color.lerpColors(fogColor, chamberFogColor, t);
+      scene.fog.near = outdoorFogNear * (1 - t) + 12.5 * t;
+      scene.fog.far = outdoorFogFar * (1 - t) + 38.0 * t;
+    }
+    skyMesh.visible = t < 0.94;
+    if (bloomPass) {
+      bloomPass.strength = 0.18 + 0.28 * t;
+      bloomPass.threshold = 1.04 - 0.16 * t;
+    }
+  };
+
+  const renderFrame = (): void => {
+    if (composer) {
+      composer.render();
+    } else {
+      renderer.render(scene, camera);
+    }
   };
 
   const resize = (w: number, h: number): void => {
     const sw = Math.max(1, w);
     const sh = Math.max(1, h);
+    const dpr = isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2);
     camera.aspect = sw / sh;
     camera.updateProjectionMatrix();
+    renderer.setPixelRatio(dpr);
     renderer.setSize(sw, sh);
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    if (composer) {
+      composer.setPixelRatio(dpr);
+      composer.setSize(sw, sh);
+    }
+    if (bloomPass) {
+      const bloomScale = isMobile ? 0.38 : 0.5;
+      bloomPass.resolution.set(
+        Math.max(1, Math.floor(sw * bloomScale)),
+        Math.max(1, Math.floor(sh * bloomScale)),
+      );
+    }
   };
 
   const dispose = (): void => {
+    composer?.dispose();
+    composerRT?.dispose();
     detailMap.dispose();
     bumpMap.dispose();
     terrainMaterial.dispose();
@@ -410,6 +574,9 @@ export function createRenderRig(container: HTMLElement): RenderRig {
     updateSunFollow,
     updateBiomeGroundBounce,
     updateFogForRadius,
+    updateUndergroundAtmosphere,
+    renderFrame,
+    setRuinHoles,
     resize,
     dispose,
   };

@@ -30,7 +30,8 @@ export class WizardHands {
   private readonly skinShadeMat: THREE.MeshStandardMaterial;
   private readonly geometries: THREE.BufferGeometry[] = [];
 
-  private castBlend = 0;
+  private leftSpellBlend = 0;
+  private rightCastBlend = 0;
   private swayTime = 0;
   private bobX = 0;
   private bobY = 0;
@@ -206,9 +207,13 @@ export class WizardHands {
     sprinting: boolean,
     isCasting: boolean,
     inWater: boolean,
+    offHandSpell: 'shock' | 'shield' = 'shock',
+    isBlocking = false,
   ): void {
     this.swayTime += dt * (isMoving ? (sprinting ? 11.0 : inWater ? 4.8 : 7.6) : 1.6);
-    this.castBlend = THREE.MathUtils.damp(this.castBlend, isCasting ? 1 : 0, isCasting ? 20 : 12, dt);
+    const leftActive = offHandSpell === 'shield' ? isBlocking : isCasting;
+    this.leftSpellBlend = THREE.MathUtils.damp(this.leftSpellBlend, leftActive ? 1 : 0, leftActive ? 20 : 12, dt);
+    this.rightCastBlend = THREE.MathUtils.damp(this.rightCastBlend, isCasting ? 1 : 0, isCasting ? 20 : 12, dt);
     this.lookLagX = THREE.MathUtils.damp(this.lookLagX, 0, 11, dt);
     this.lookLagY = THREE.MathUtils.damp(this.lookLagY, 0, 11, dt);
 
@@ -224,13 +229,15 @@ export class WizardHands {
     const halfH = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)) * handDepth;
     const halfW = halfH * camera.aspect;
 
-    // Subtle crisp electric recoil tremor during 0.2 s pulse
-    const tremor = this.castBlend * 0.0045;
-    const tremX = Math.sin(elapsed * 64) * tremor;
-    const tremY = Math.cos(elapsed * 73) * tremor;
+    const rTremor = this.rightCastBlend * 0.0045;
+    const lTremor = offHandSpell === 'shock' ? this.leftSpellBlend * 0.0045 : this.leftSpellBlend * 0.002;
+    const tremX = Math.sin(elapsed * 64) * rTremor;
+    const tremY = Math.cos(elapsed * 73) * rTremor;
+    const ltX = Math.sin(elapsed * 64) * lTremor;
+    const ltY = Math.cos(elapsed * 73) * lTremor;
 
-    this.applyHandPose(this.leftHand, -1, halfW, halfH, handDepth, this.castBlend, elapsed, tremX, tremY);
-    this.applyHandPose(this.rightHand, 1, halfW, halfH, handDepth, this.castBlend, elapsed, -tremX, tremY);
+    this.applyHandPose(this.leftHand, -1, halfW, halfH, handDepth, this.leftSpellBlend, elapsed, -ltX, ltY, offHandSpell === 'shield');
+    this.applyHandPose(this.rightHand, 1, halfW, halfH, handDepth, this.rightCastBlend, elapsed, tremX, tremY, false);
   }
 
   private applyHandPose(
@@ -243,14 +250,15 @@ export class WizardHands {
     elapsed: number,
     tremX: number,
     tremY: number,
+    isShieldHand: boolean,
   ): void {
     // Larger natural first-person hands anchored directly at the bottom-outer corners (never floating mid-air)
     const handScale = THREE.MathUtils.clamp(halfW / (halfH * 0.85), 1.08, 1.65);
     hand.root.scale.setScalar(handScale);
 
     // Keep the wrist base permanently pinned to the bottom-outer corner during both idle & casting
-    const anchorX = side * (halfW * 0.85);
-    const anchorY = -halfH * 0.90;
+    const anchorX = side * (halfW * (isShieldHand ? THREE.MathUtils.lerp(0.85, 0.62, c) : 0.85));
+    const anchorY = -halfH * (isShieldHand ? THREE.MathUtils.lerp(0.90, 0.68, c) : 0.90);
     const anchorZ = -depth;
 
     const breathe = Math.sin(elapsed * 1.85 + side * 0.7) * 0.0025 * (1 - c * 0.5);
@@ -264,29 +272,32 @@ export class WizardHands {
       anchorZ,
     );
 
-    // Animate the attack through wrist pitch/yaw/roll rather than translating away from the edge
+    // Animate the attack/guard through wrist pitch/yaw/roll rather than translating away from the edge
     hand.root.rotation.set(
-      THREE.MathUtils.lerp(0.16, 0.34, c) + this.lookLagY * 0.65,
-      THREE.MathUtils.lerp(side * 0.34, side * 0.48, c) + this.lookLagX * 0.7,
-      THREE.MathUtils.lerp(side * -0.26, side * -0.78, c),
+      THREE.MathUtils.lerp(0.16, isShieldHand ? 0.58 : 0.34, c) + this.lookLagY * 0.65,
+      THREE.MathUtils.lerp(side * 0.34, isShieldHand ? side * 0.72 : side * 0.48, c) + this.lookLagX * 0.7,
+      THREE.MathUtils.lerp(side * -0.26, isShieldHand ? side * -1.05 : side * -0.78, c),
     );
 
-    // Slightly curled relaxed fingers -> poised open casting spread
+    // Slightly curled relaxed fingers -> poised open casting/guarding spread
     for (let i = 0; i < hand.fingers.length; i++) {
       const f = hand.fingers[i];
       const restCurl = -0.34 - i * 0.06;
-      const castSpread = 0.08 + Math.sin(elapsed * 30 + i * 1.3 + side) * 0.04;
+      const castSpread = isShieldHand
+        ? 0.16
+        : 0.08 + Math.sin(elapsed * 30 + i * 1.3 + side) * 0.04;
       f.rotation.x = THREE.MathUtils.lerp(restCurl, castSpread, c);
     }
     hand.thumb.rotation.x = THREE.MathUtils.lerp(-0.18, 0.14, c);
 
-    // Subtle crisp cyan pulse on the gold signet ring when casting
+    // Blue glow for Shock hand, solar-gold glow for Shield hand
+    hand.sigilMat.emissive.set(isShieldHand ? '#f5b82e' : '#47d4ff');
     hand.sigilMat.emissiveIntensity = THREE.MathUtils.lerp(
-      0.12 + Math.sin(elapsed * 2.2) * 0.04,
-      1.6 + Math.sin(elapsed * 42) * 0.3,
+      isShieldHand ? 0.32 + Math.sin(elapsed * 2.6) * 0.08 : 0.12 + Math.sin(elapsed * 2.2) * 0.04,
+      isShieldHand ? 1.8 + Math.sin(elapsed * 16) * 0.2 : 1.6 + Math.sin(elapsed * 42) * 0.3,
       c,
     );
-    hand.sigilRing.rotation.z = elapsed * (0.35 + c * 3.8) * side;
+    hand.sigilRing.rotation.z = elapsed * (0.35 + c * (isShieldHand ? 1.8 : 3.8)) * side;
   }
 
   public dispose(): void {

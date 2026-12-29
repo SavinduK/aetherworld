@@ -6,16 +6,21 @@ import {
   ChevronRight,
   ChevronUp,
   FastForward,
+  Shield,
   Zap,
 } from 'lucide-react';
 
 interface TouchControlsProps {
   manaExhausted: boolean;
   isCasting: boolean;
+  shieldUnlocked: boolean;
+  offHandSpell: 'shock' | 'shield';
+  isBlocking: boolean;
   onMoveChange: (x: number, z: number) => void;
   onSprintChange: (active: boolean) => void;
   onJumpChange: (active: boolean) => void;
   onActionChange: (active: boolean) => void;
+  onBlockChange: (active: boolean) => void;
 }
 
 type ArrowKey = 'up' | 'down' | 'left' | 'right';
@@ -23,10 +28,14 @@ type ArrowKey = 'up' | 'down' | 'left' | 'right';
 export function TouchControls({
   manaExhausted,
   isCasting,
+  shieldUnlocked,
+  offHandSpell,
+  isBlocking,
   onMoveChange,
   onSprintChange,
   onJumpChange,
   onActionChange,
+  onBlockChange,
 }: TouchControlsProps) {
   const arrowPointersRef = useRef<Record<ArrowKey, Set<number>>>({
     up: new Set(),
@@ -37,6 +46,7 @@ export function TouchControls({
   const sprintPointersRef = useRef<Set<number>>(new Set());
   const jumpPointersRef = useRef<Set<number>>(new Set());
   const actionPointersRef = useRef<Set<number>>(new Set());
+  const blockPointersRef = useRef<Set<number>>(new Set());
 
   const [pressedArrows, setPressedArrows] = useState<Record<ArrowKey, boolean>>({
     up: false,
@@ -47,6 +57,7 @@ export function TouchControls({
   const [sprintHeld, setSprintHeld] = useState(false);
   const [jumpHeld, setJumpHeld] = useState(false);
   const [actionHeld, setActionHeld] = useState(false);
+  const [blockHeld, setBlockHeld] = useState(false);
 
   const emitMove = () => {
     const p = arrowPointersRef.current;
@@ -208,6 +219,24 @@ export function TouchControls({
           <FastForward className="h-4 w-4 sm:h-5 sm:w-5" />
           <span className="mt-0.5">Run</span>
         </button>
+
+        {shieldUnlocked && offHandSpell === 'shield' && (
+          <button
+            type="button"
+            aria-label="Raise shield"
+            {...bindHoldButton(blockPointersRef, setBlockHeld, onBlockChange)}
+            className={`flex h-13 w-13 sm:h-15 sm:w-15 touch-none select-none flex-col items-center justify-center rounded-full border-2 text-[9px] sm:text-[10px] font-semibold tracking-wide transition-transform duration-100 ${
+              isBlocking || blockHeld
+                ? 'scale-95 border-[#fff0a6] bg-[#f5b82e]/90 text-[#1b1608] shadow-[0_0_22px_rgba(245,184,46,0.68)]'
+                : manaExhausted
+                  ? 'border-white/18 bg-[#1f2c34]/68 text-[#8ea2ae]'
+                  : 'border-[#f5b82e]/75 bg-[#282112]/78 text-[#fff0a6]'
+            }`}
+          >
+            <Shield className="h-4 w-4 sm:h-5 sm:w-5" />
+            <span className="mt-0.5">Shield</span>
+          </button>
+        )}
 
         <button
           type="button"

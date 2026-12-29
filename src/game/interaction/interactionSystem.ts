@@ -19,7 +19,7 @@ import {
 } from './worldState';
 
 export const LIGHTNING_RANGE = 24.0;
-const LIGHTNING_DAMAGE_PER_PULSE = 26;
+const LIGHTNING_DAMAGE_PER_PULSE = 47; // +80% (1.8x previous 26)
 const GRAVITY = 21.0;
 
 const MAX_ACTIVE_FALLING_TREES = 6;
@@ -107,6 +107,10 @@ export interface InteractionCallbacks {
   onTreeCrash: (strength: number) => void;
   onStoneHit: (strength: number) => void;
   onStoneBreak: (strength: number) => void;
+  onTreeFelled?: () => void;
+  onStoneDestroyed?: () => void;
+  onEntityLightningHit?: (entityId: number, hitX: number, hitY: number, hitZ: number) => boolean;
+  onChainArc?: (fromGX: number, fromY: number, fromGZ: number, toGX: number, toY: number, toGZ: number) => void;
 }
 
 function isFlammablePlant(p: PlantInstance): boolean {
@@ -317,6 +321,8 @@ export class WorldInteractionSystem {
   public totalLogsCollected = 0;
   public totalShardsCollected = 0;
   public impactShake = 0;
+  private shockDamage = LIGHTNING_DAMAGE_PER_PULSE;
+  private chainEnabled = false;
   private rngState = 9001;
 
   constructor(
@@ -356,6 +362,11 @@ export class WorldInteractionSystem {
 
   public setPlayerDamageable(target: Damageable): void {
     this.playerDamageable = target;
+  }
+
+  public setShockConfig(damagePerPulse: number, chainEnabled: boolean): void {
+    this.shockDamage = Math.max(1, damagePerPulse);
+    this.chainEnabled = chainEnabled;
   }
 
   /** Register a future animal/creature so falling trees & spells can damage it via the shared interface. */
@@ -696,7 +707,7 @@ export class WorldInteractionSystem {
         const dirZ = hit.hitZ - playerGZ;
         const dLen = Math.hypot(dirX, dirZ) || 1;
         et.damageable.takeDamage({
-          amount: LIGHTNING_DAMAGE_PER_PULSE,
+          amount: this.shockDamage,
           kind: 'lightning',
           hitX: hit.hitX,
           hitY: hit.hitY,
@@ -706,6 +717,11 @@ export class WorldInteractionSystem {
           dirZ: dirZ / dLen,
         });
         this.effects.spawnHitFlash(hit.hitX, hit.hitY, hit.hitZ, 0.56, '#c8f3ff', 0.14);
+
+        const wasShocked = this.callbacks.onEntityLightningHit?.(et.damageable.id, hit.hitX, hit.hitY, hit.hitZ) ?? false;
+        if (this.chainEnabled && wasShocked) {
+          this.triggerChainLightning(et.damageable.id, hit.hitX, hit.hitY, hit.hitZ, playerGX, playerGZ);
+        }
         break;
       }
       return;
@@ -722,7 +738,7 @@ export class WorldInteractionSystem {
           dirZ = hit.hitZ - playerGZ;
         }
         dmgTarget.takeDamage({
-          amount: LIGHTNING_DAMAGE_PER_PULSE,
+          amount: this.shockDamage,
           kind: 'lightning',
           hitX: hit.hitX,
           hitY: hit.hitY,
@@ -740,7 +756,7 @@ export class WorldInteractionSystem {
       if (rec && !rec.broken) {
         const dmgTarget = this.makeFallenTrunkDamageable(rec);
         dmgTarget.takeDamage({
-          amount: LIGHTNING_DAMAGE_PER_PULSE,
+          amount: this.shockDamage,
           kind: 'lightning',
           hitX: hit.hitX,
           hitY: hit.hitY,
@@ -771,7 +787,7 @@ export class WorldInteractionSystem {
 
       const dmgTarget = this.makePlantDamageable(plant);
       dmgTarget.takeDamage({
-        amount: LIGHTNING_DAMAGE_PER_PULSE,
+        amount: this.shockDamage,
         kind: 'lightning',
         hitX: hit.hitX,
         hitY: hit.hitY,
@@ -783,6 +799,105 @@ export class WorldInteractionSystem {
     } else if (hit.targetKind === 'bush') {
       this.effects.spawnHitFlash(hit.hitX, hit.hitY, hit.hitZ, 0.55, '#ffd080', 0.16);
       this.igniteBush(plant, this.nextChainId++, 0);
+    }
+  }
+
+  private triggerChainLightning(
+    sourceEntityId: number,
+    srcX: number,
+    srcY: number,
+    srcZ: number,
+    playerGX: number,
+    playerGZ: number,
+  ): void {
+    const chainDmg = Math.round(this.shockDamage * 0.62);
+    // 1. Prefer chaining to nearest other live enemy within 15m
+    let bestEnemy: RegisteredWorldTarget | null = null;
+    let bestDistSq = 15 * 15;
+    for (let i = 0; i < this.extraTargets.length; i++) {
+      const et = this.extraTargets[i];
+      if (et.damageable.id === sourceEntityId || et.damageable.destroyed) continue;
+      et.getPosition(this._tmpPos);
+      const dx = this._tmpPos.x - srcX;
+      const dz = this._tmpPos.z - srcZ;
+      const dSq = dx * dx + dz * dz;
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        bestEnemy = et;
+      }
+    }
+    if (bestEnemy) {
+      bestEnemy.getPosition(this._tmpPos);
+      const tx = this._tmpPos.x;
+      const ty = this._tmpPos.y + bestEnemy.height * 0.55;
+      const tz = this._tmpPos.z;
+      bestEnemy.damageable.takeDamage({
+        amount: chainDmg,
+        kind: 'lightning',
+        hitX: tx,
+        hitY: ty,
+        hitZ: tz,
+        dirX: tx - srcX,
+        dirY: 0.1,
+        dirZ: tz - srcZ,
+      });
+      this.effects.spawnHitFlash(tx, ty, tz, 0.54, '#7ee6ff', 0.16);
+      this.callbacks.onChainArc?.(srcX, srcY, srcZ, tx, ty, tz);
+      return;
+    }
+
+    // 2. Otherwise chain to nearest rock within 9m so solo fights still spark dramatically
+    if (this.rocks) {
+      const rCount = this.rocks.getRocksInRadius(srcX, srcZ, 9, this._nearbyRocks);
+      let bestRock: RockInstance | null = null;
+      let rBest = 9 * 9;
+      for (let i = 0; i < rCount; i++) {
+        const r = this._nearbyRocks[i];
+        if (this.store.isRockRemoved(r.id)) continue;
+        const dSq = (r.x - srcX) ** 2 + (r.z - srcZ) ** 2;
+        if (dSq < rBest) {
+          rBest = dSq;
+          bestRock = r;
+        }
+      }
+      if (bestRock) {
+        const ty = bestRock.y + bestRock.scaleY * 0.5;
+        this.makeRockDamageable(bestRock).takeDamage({
+          amount: chainDmg,
+          kind: 'lightning',
+          hitX: bestRock.x,
+          hitY: ty,
+          hitZ: bestRock.z,
+          dirX: bestRock.x - playerGX,
+          dirY: 0.3,
+          dirZ: bestRock.z - playerGZ,
+        });
+        this.effects.spawnHitFlash(bestRock.x, ty, bestRock.z, 0.48, '#7ee6ff', 0.15);
+        this.callbacks.onChainArc?.(srcX, srcY, srcZ, bestRock.x, ty, bestRock.z);
+        return;
+      }
+    }
+
+    // 3. Fallback: nearest tree within 9m
+    const pCount = this.vegetation.getPlantsInRadius(srcX, srcZ, 9, this._nearbyPlants);
+    for (let i = 0; i < pCount; i++) {
+      const p = this._nearbyPlants[i];
+      const sp = SPECIES_BY_ID[p.speciesId];
+      if (sp.layer !== 'canopy' || this.store.isPlantRemoved(p.id)) continue;
+      const ty = p.y + sp.visuals.matureHeight * p.scale * 0.45;
+      this.makePlantDamageable(p).takeDamage({
+        amount: chainDmg,
+        kind: 'lightning',
+        hitX: p.x,
+        hitY: ty,
+        hitZ: p.z,
+        dirX: p.x - srcX,
+        dirY: 0,
+        dirZ: p.z - srcZ,
+      });
+      this.effects.spawnHitFlash(p.x, ty, p.z, 0.48, '#7ee6ff', 0.15);
+      this.callbacks.onChainArc?.(srcX, srcY, srcZ, p.x, ty, p.z);
+      break;
     }
   }
 
@@ -951,6 +1066,7 @@ export class WorldInteractionSystem {
           self.rockHealth.delete(r.id);
           self.rocks?.markDirty();
           self.callbacks.onStoneBreak(r.sizeTier === 'large' ? 1.0 : 0.75);
+          self.callbacks.onStoneDestroyed?.();
           self.effects.spawnSmoke(r.x, r.y + r.scaleY * 0.35, r.z, r.radius * 0.6, 0.78);
           const bonusShards = r.sizeTier === 'large' ? 4 : r.sizeTier === 'medium' ? 3 : 2;
           for (let i = 0; i < bonusShards; i++) {
@@ -1178,6 +1294,7 @@ export class WorldInteractionSystem {
 
     this.effects.spawnWoodBurst(p.x, p.y + 1.0, p.z, 8, sp.visuals.barkColor, 4.8);
     this.callbacks.onWoodHit(0.9);
+    this.callbacks.onTreeFelled?.();
   }
 
   private breakFallenTrunkIntoLogs(rec: FallenTrunkRecord): void {

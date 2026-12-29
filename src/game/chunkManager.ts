@@ -1,4 +1,7 @@
 import * as THREE from 'three';
+import ChunkWorker from './chunkWorker?worker&inline';
+import type { ChunkWorkerErrorPayload } from './chunkWorker';
+import { buildChunkPayload } from './meshBuilder';
 import {
   CHUNK_SIZE,
   ChunkBuildRequest,
@@ -50,9 +53,10 @@ export class ChunkManager {
   private readonly terrainMaterial: THREE.MeshStandardMaterial;
   private readonly waterMaterials: WaterMaterialSet;
 
-  private readonly workers: Worker[] = [];
+  private readonly workers: Array<Worker | null> = [];
   private readonly busyWorkers = new Set<number>();
   private readonly workerJobId = new Map<number, number>();
+  private readonly workerJobMap = new Map<number, PendingJob>();
   private readonly activeJobsByKey = new Map<string, { id: number; lod: LodLevel }>();
   private readonly queue: PendingJob[] = [];
   private readonly loaded = new Map<string, LoadedChunk>();
@@ -64,6 +68,10 @@ export class ChunkManager {
   private lastCenterCx = Number.NaN;
   private lastCenterCz = Number.NaN;
   private lodDebugView = false;
+  private useMainThreadFallback = false;
+  private fallbackTimerId = 0;
+  private fallbackWarned = false;
+  private disposed = false;
 
   public originX = 0;
   public originZ = 0;
@@ -87,30 +95,110 @@ export class ChunkManager {
     const hw = typeof navigator !== 'undefined' ? (navigator.hardwareConcurrency || 4) : 4;
     const workerCount = Math.max(2, Math.min(4, hw - 1));
 
+    if (typeof Worker === 'undefined') {
+      this.enableFallback('Web Workers unavailable');
+      return;
+    }
+
     for (let i = 0; i < workerCount; i++) {
-      const worker = new Worker(new URL('./chunkWorker.ts', import.meta.url), {
-        type: 'module',
-      });
+      let worker: Worker;
+      try {
+        worker = new ChunkWorker();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.enableFallback(`Worker construction failed (${msg})`);
+        break;
+      }
+
       const workerIndex = i;
-      worker.onmessage = (event: MessageEvent<ChunkBuildResult>) => {
+      worker.onmessage = (event: MessageEvent<ChunkBuildResult | ChunkWorkerErrorPayload>) => {
         this.onWorkerMessage(workerIndex, event.data);
       };
-      worker.onerror = (err) => {
-        console.error('[ChunkManager] worker error:', err);
-        this.busyWorkers.delete(workerIndex);
-        const failedId = this.workerJobId.get(workerIndex);
-        this.workerJobId.delete(workerIndex);
-        if (failedId !== undefined) {
-          for (const [k, job] of this.activeJobsByKey) {
-            if (job.id === failedId) {
-              this.activeJobsByKey.delete(k);
-              break;
-            }
-          }
-        }
-        this.pumpQueue();
+      worker.onerror = (err: ErrorEvent | Event) => {
+        err.preventDefault?.();
+        this.handleWorkerFailure(workerIndex, err);
       };
       this.workers.push(worker);
+    }
+
+    if (this.workers.every((w) => w === null)) {
+      this.enableFallback('No active chunk workers');
+    }
+  }
+
+  private enableFallback(reason: string): void {
+    this.useMainThreadFallback = true;
+    if (!this.fallbackWarned) {
+      this.fallbackWarned = true;
+      console.warn(`[ChunkManager] Switching to main-thread chunk builder: ${reason}`);
+    }
+    this.scheduleFallbackPump();
+  }
+
+  private handleWorkerFailure(workerIndex: number, err: ErrorEvent | Event): void {
+    const worker = this.workers[workerIndex];
+    if (worker) {
+      try {
+        worker.terminate();
+      } catch {
+        // ignore termination errors on dead workers
+      }
+      this.workers[workerIndex] = null;
+    }
+
+    this.busyWorkers.delete(workerIndex);
+    this.workerJobId.delete(workerIndex);
+    const failedJob = this.workerJobMap.get(workerIndex);
+    this.workerJobMap.delete(workerIndex);
+
+    if (failedJob) {
+      const active = this.activeJobsByKey.get(failedJob.key);
+      if (active && active.id === failedJob.id) {
+        // Re-queue so no terrain chunk is dropped
+        this.queue.unshift(failedJob);
+      }
+    }
+
+    const activeWorkerCount = this.workers.reduce((acc, w) => acc + (w ? 1 : 0), 0);
+    if (activeWorkerCount === 0) {
+      const detail =
+        typeof ErrorEvent !== 'undefined' && err instanceof ErrorEvent && err.message
+          ? `${err.message} (${err.filename}:${err.lineno})`
+          : 'Worker script failed to load';
+      this.enableFallback(detail);
+      return;
+    }
+
+    this.pumpQueue();
+  }
+
+  private scheduleFallbackPump(): void {
+    if (this.disposed || this.fallbackTimerId !== 0 || this.queue.length === 0) return;
+    this.fallbackTimerId = window.setTimeout(() => {
+      this.fallbackTimerId = 0;
+      this.runFallbackBatch();
+    }, 0);
+  }
+
+  private runFallbackBatch(): void {
+    if (this.disposed || this.queue.length === 0) return;
+    const deadline = performance.now() + 10;
+    while (this.queue.length > 0 && performance.now() < deadline) {
+      const job = this.queue.shift();
+      if (!job) break;
+      const active = this.activeJobsByKey.get(job.key);
+      if (!active || active.id !== job.id) continue;
+      const payload = buildChunkPayload({
+        id: job.id,
+        seedHash: this.seedHash,
+        cx: job.cx,
+        cz: job.cz,
+        lod: job.lod,
+      });
+      this.applyChunkResult(payload);
+    }
+    if (this.queue.length > 0) {
+      this.scheduleFallbackPump();
     }
   }
 
@@ -259,15 +347,27 @@ export class ChunkManager {
   }
 
   private pumpQueue(): void {
-    if (this.queue.length === 0) return;
+    if (this.disposed || this.queue.length === 0) return;
+
+    if (this.useMainThreadFallback) {
+      this.scheduleFallbackPump();
+      return;
+    }
+
+    let dispatchedAny = false;
+    let aliveCount = 0;
 
     for (let i = 0; i < this.workers.length; i++) {
+      const worker = this.workers[i];
+      if (!worker) continue;
+      aliveCount++;
       if (this.busyWorkers.has(i)) continue;
       const job = this.queue.shift();
       if (!job) break;
 
       this.busyWorkers.add(i);
       this.workerJobId.set(i, job.id);
+      this.workerJobMap.set(i, job);
 
       const req: ChunkBuildRequest = {
         id: job.id,
@@ -276,62 +376,90 @@ export class ChunkManager {
         cz: job.cz,
         lod: job.lod,
       };
-      // Pack epoch into upper bits? Simpler: check activeJobsByKey matching job.id!
-      this.workers[i].postMessage(req);
+      try {
+        worker.postMessage(req);
+        dispatchedAny = true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.handleWorkerFailure(i, new ErrorEvent('error', { message: msg }));
+      }
+    }
+
+    if (aliveCount === 0 && !dispatchedAny) {
+      this.enableFallback('No active chunk workers');
     }
   }
 
-  private onWorkerMessage(workerIndex: number, payload: ChunkBuildResult): void {
+  private onWorkerMessage(
+    workerIndex: number,
+    payload: ChunkBuildResult | ChunkWorkerErrorPayload,
+  ): void {
     this.busyWorkers.delete(workerIndex);
     this.workerJobId.delete(workerIndex);
+    this.workerJobMap.delete(workerIndex);
 
+    if ('error' in payload) {
+      console.warn(`[ChunkManager] chunk build failed (${payload.cx},${payload.cz}): ${payload.error}`);
+      const key = chunkKey(payload.cx, payload.cz);
+      const active = this.activeJobsByKey.get(key);
+      if (active && active.id === payload.id) {
+        this.activeJobsByKey.delete(key);
+      }
+      this.pumpQueue();
+      return;
+    }
+
+    this.applyChunkResult(payload);
+
+    // Keep workers saturated until queue empties
+    this.pumpQueue();
+  }
+
+  private applyChunkResult(payload: ChunkBuildResult): void {
     const key = chunkKey(payload.cx, payload.cz);
     const active = this.activeJobsByKey.get(key);
 
     // Discard stale results from an older seed or superseded LOD request
-    if (active && active.id === payload.id) {
-      this.activeJobsByKey.delete(key);
+    if (!active || active.id !== payload.id) return;
 
-      // Verify still inside range
-      const dx = Math.abs(payload.cx - this.lastCenterCx);
-      const dz = Math.abs(payload.cz - this.lastCenterCz);
-      const stillInRange =
-        Number.isFinite(this.lastCenterCx) && Math.max(dx, dz) <= this.loadRadius + 1;
+    this.activeJobsByKey.delete(key);
 
-      if (stillInRange) {
-        const prev = this.loaded.get(key);
-        const built = createChunkMeshGroupFromPayload(
-          payload,
-          this.terrainMaterial,
-          this.waterMaterials,
-          this.lodDebugView,
-          this.originX,
-          this.originZ,
-        );
+    // Verify still inside range
+    const dx = Math.abs(payload.cx - this.lastCenterCx);
+    const dz = Math.abs(payload.cz - this.lastCenterCz);
+    const stillInRange =
+      Number.isFinite(this.lastCenterCx) && Math.max(dx, dz) <= this.loadRadius + 1;
 
-        const chunk: LoadedChunk = {
-          key,
-          cx: payload.cx,
-          cz: payload.cz,
-          lod: payload.lod,
-          group: built.group,
-          terrainMesh: built.terrainMesh,
-          waterGroup: built.waterGroup,
-          triangles: built.triangles,
-        };
+    if (!stillInRange) return;
 
-        this.scene.add(chunk.group);
-        this.totalTriangles += chunk.triangles;
-        this.loaded.set(key, chunk);
+    const prev = this.loaded.get(key);
+    const built = createChunkMeshGroupFromPayload(
+      payload,
+      this.terrainMaterial,
+      this.waterMaterials,
+      this.lodDebugView,
+      this.originX,
+      this.originZ,
+    );
 
-        if (prev) {
-          this.disposeChunk(prev);
-        }
-      }
+    const chunk: LoadedChunk = {
+      key,
+      cx: payload.cx,
+      cz: payload.cz,
+      lod: payload.lod,
+      group: built.group,
+      terrainMesh: built.terrainMesh,
+      waterGroup: built.waterGroup,
+      triangles: built.triangles,
+    };
+
+    this.scene.add(chunk.group);
+    this.totalTriangles += chunk.triangles;
+    this.loaded.set(key, chunk);
+
+    if (prev) {
+      this.disposeChunk(prev);
     }
-
-    // Keep workers saturated until queue empties
-    this.pumpQueue();
   }
 
   private disposeChunk(chunk: LoadedChunk): void {
@@ -350,14 +478,20 @@ export class ChunkManager {
   }
 
   public dispose(): void {
+    this.disposed = true;
+    if (this.fallbackTimerId !== 0) {
+      window.clearTimeout(this.fallbackTimerId);
+      this.fallbackTimerId = 0;
+    }
     this.clearLoaded();
     this.queue.length = 0;
     this.activeJobsByKey.clear();
     for (const worker of this.workers) {
-      worker.terminate();
+      worker?.terminate();
     }
     this.workers.length = 0;
     this.busyWorkers.clear();
     this.workerJobId.clear();
+    this.workerJobMap.clear();
   }
 }

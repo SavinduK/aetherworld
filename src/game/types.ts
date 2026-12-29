@@ -11,7 +11,7 @@ export type LodLevel = 0 | 1 | 2 | 3 | 4;
 
 export type BiomeId = 'forest' | 'desert' | 'mountain' | 'snow';
 export type DebugMapMode = 'biome' | 'temperature' | 'moisture';
-export type GameMode = 'title' | 'playing' | 'paused';
+export type GameMode = 'title' | 'playing' | 'paused' | 'skilltree';
 
 export interface BiomeWeights {
   forest: number;
@@ -115,6 +115,13 @@ export interface GameHudState {
   pointerLocked: boolean;
   logToastSeq: number;
   logToastText: string | null;
+  interactPrompt: string | null;
+  interactKey: string | null;
+  xp: number;
+  shieldUnlocked: boolean;
+  isBlocking: boolean;
+  mainHandSpell: 'shock';
+  offHandSpell: 'shock' | 'shield';
 }
 
 export interface SolidCollider {
