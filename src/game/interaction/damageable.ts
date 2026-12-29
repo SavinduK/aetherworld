@@ -3,9 +3,9 @@
  * fallen trunks, the player, and future animals/entities.
  */
 
-export type DamageKind = 'lightning' | 'falling_tree' | 'fire';
+export type DamageKind = 'lightning' | 'falling_tree' | 'fire' | 'energy_orb';
 
-export type DamageTargetKind = 'tree' | 'bush' | 'fallen_trunk' | 'rock' | 'player' | 'animal';
+export type DamageTargetKind = 'tree' | 'bush' | 'fallen_trunk' | 'rock' | 'player' | 'animal' | 'enemy';
 
 export interface DamageEvent {
   amount: number;

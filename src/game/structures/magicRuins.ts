@@ -330,10 +330,11 @@ function buildRuinLayout(
   const fwdX = -Math.sin(rotationY);
   const fwdZ = -Math.cos(rotationY);
 
-  // Player spawns right ON the magic circle, slightly back from center so the glowing sigil
-  // and twin heroic monoliths frame the opening view cleanly like the reference.
-  const spawnPlayerX = cx - fwdX * 1.1;
-  const spawnPlayerZ = cz - fwdZ * 1.1;
+  // Player spawns just outside the ruin entrance (11.4 m back along -fwd), safe from the hovering
+  // Soul Guardian inside the circle while looking straight across the magic circle & twin monoliths.
+  const spawnDist = 11.4;
+  const spawnPlayerX = cx - fwdX * spawnDist;
+  const spawnPlayerZ = cz - fwdZ * spawnDist;
   const spawnPlayerYaw = rotationY;
 
   // ---------------------------------------------------------------------------

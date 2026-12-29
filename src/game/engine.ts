@@ -9,6 +9,7 @@ import { createRenderRig, RenderRig } from './rendering';
 import { sampleSlope, sampleTerrainFull } from './terrainMath';
 import { getSpawnMagicRuin } from './structures/magicRuins';
 import { MagicRuinRenderer } from './structures/ruinRenderer';
+import { SoulGuardianSystem } from './enemies/soulGuardian';
 import {
   CHUNK_SIZE,
   DEFAULT_LOAD_RADIUS,
@@ -55,6 +56,7 @@ export class TerrainEngine {
   private readonly vegetation: VegetationRenderer;
   private readonly rocks: RockRenderer;
   private readonly ruins: MagicRuinRenderer;
+  private readonly guardians: SoulGuardianSystem;
   private readonly interaction: WorldInteractionSystem;
   private readonly player: PlayerController;
   private readonly wizardHands: WizardHands;
@@ -84,6 +86,7 @@ export class TerrainEngine {
   private ruinCenterX = 0;
   private ruinCenterZ = 0;
   private titleOrbitAngle = 0.65;
+  private playerHitShake = 0;
 
   private rafId = 0;
   private disposed = false;
@@ -116,6 +119,7 @@ export class TerrainEngine {
     plantId: -1,
     fallenTrunkId: -1,
     rockId: -1,
+    entityId: -1,
   };
 
   private readonly resizeObserver: ResizeObserver;
@@ -218,6 +222,19 @@ export class TerrainEngine {
       },
     };
     this.interaction.setPlayerDamageable(playerDamageable);
+
+    this.guardians = new SoulGuardianSystem(this.rig.scene, this.seedHash, {
+      onDamagePlayer: (amount) => {
+        this.takeDamage(amount);
+        this.playerHitShake = Math.min(1, this.playerHitShake + 0.72);
+      },
+      onRegisterTarget: (target) => this.interaction.registerDamageable(target),
+      onUnregisterTarget: (id) => this.interaction.unregisterDamageable(id),
+      onOrbLaunch: () => this.audio.playSoulOrbLaunch(),
+      onGuardianHit: (strength) => this.audio.playSoulHit(strength),
+      onGuardianDeath: () => this.audio.playSoulDeath(),
+      onPlayerImpact: () => this.audio.playPlayerHit(),
+    });
 
     // Mount first-person wizard hands directly onto the camera
     this.wizardHands = new WizardHands();
@@ -365,8 +382,7 @@ export class TerrainEngine {
     this.isCasting = false;
     this.pulseCooldown = 0;
     this.rebaseToWorld(this.spawnX, this.spawnZ);
-    this.player.teleport(this.spawnX, this.spawnZ, this.seedHash, this.spawnYaw, -0.14);
-    this.player.globalY = Math.max(this.player.globalY, this.spawnPlatformY + 0.02 + EYE_HEIGHT);
+    this.player.teleport(this.spawnX, this.spawnZ, this.seedHash, this.spawnYaw, -0.06);
     this.chunkManager.update(this.player.globalX, this.player.globalZ);
     this.emitHud();
   }
@@ -383,6 +399,7 @@ export class TerrainEngine {
     this.spawnYaw = spawnRuin.spawnPlayerYaw;
     this.spawnPlatformY = spawnRuin.platformY;
     this.titleOrbitAngle = spawnRuin.rotationY + Math.PI * 0.85;
+    this.playerHitShake = 0;
 
     const originX = Math.floor(spawnRuin.x / CHUNK_SIZE) * CHUNK_SIZE;
     const originZ = Math.floor(spawnRuin.z / CHUNK_SIZE) * CHUNK_SIZE;
@@ -392,9 +409,20 @@ export class TerrainEngine {
     this.rocks.resetSeed(this.seedHash);
     this.ruins.resetSeed(this.seedHash);
     this.interaction.resetSeed(this.seedHash);
-    this.player.teleport(this.spawnX, this.spawnZ, this.seedHash, this.spawnYaw, -0.14);
-    this.player.globalY = Math.max(this.player.globalY, this.spawnPlatformY + 0.02 + EYE_HEIGHT);
-    this.ruins.update(this.elapsed, this.player.globalX, this.player.globalZ, originX, originZ);
+    this.guardians.resetSeed(this.seedHash);
+    this.player.teleport(this.spawnX, this.spawnZ, this.seedHash, this.spawnYaw, -0.06);
+    this.ruins.update(this.elapsed, this.ruinCenterX, this.ruinCenterZ, originX, originZ);
+    this.guardians.update(
+      0.016,
+      this.elapsed,
+      this.rig.camera,
+      this.player.globalX,
+      this.player.globalY,
+      this.player.globalZ,
+      originX,
+      originZ,
+      false,
+    );
     this.chunkManager.update(this.player.globalX, this.player.globalZ);
 
     this.rig.updateSunFollow(
@@ -567,9 +595,12 @@ export class TerrainEngine {
     } else if (this.mode === 'playing') {
       const shouldPulse = this.updateManaAndCasting(dt);
 
-      // Subtle light camera kick during lightning pulse or falling-tree impact
+      // Subtle light camera kick during lightning pulse, falling-tree impact, or orb impact
+      this.playerHitShake = Math.max(0, this.playerHitShake - dt * 2.8);
       const shakeAmp =
-        (this.lightning.isPulseVisible ? 0.008 : 0) + this.interaction.impactShake * 0.06;
+        (this.lightning.isPulseVisible ? 0.008 : 0) +
+        this.interaction.impactShake * 0.06 +
+        this.playerHitShake * 0.095;
       const shakeX = Math.sin(this.elapsed * 58) * shakeAmp;
       const shakeY = Math.cos(this.elapsed * 67) * shakeAmp;
 
@@ -717,6 +748,18 @@ export class TerrainEngine {
       this.chunkManager.originZ,
     );
 
+    this.guardians.update(
+      dt,
+      this.elapsed,
+      this.rig.camera,
+      this.mode === 'title' ? this.ruinCenterX + 100 : this.player.globalX,
+      this.player.globalY,
+      this.mode === 'title' ? this.ruinCenterZ + 100 : this.player.globalZ,
+      this.chunkManager.originX,
+      this.chunkManager.originZ,
+      this.mode === 'playing',
+    );
+
     this.interaction.update(
       dt,
       this.elapsed,
@@ -785,6 +828,7 @@ export class TerrainEngine {
     this.player.detach();
     this.lightning.dispose();
     this.wizardHands.dispose();
+    this.guardians.dispose();
     this.interaction.dispose();
     this.ruins.dispose();
     this.rocks.dispose();

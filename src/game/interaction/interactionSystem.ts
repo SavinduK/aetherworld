@@ -49,10 +49,11 @@ export interface LightningHitResult {
   nx: number;
   ny: number;
   nz: number;
-  targetKind: 'none' | 'terrain' | 'tree' | 'bush' | 'fallen_trunk' | 'rock';
+  targetKind: 'none' | 'terrain' | 'tree' | 'bush' | 'fallen_trunk' | 'rock' | 'entity';
   plantId: number;
   fallenTrunkId: number;
   rockId: number;
+  entityId: number;
 }
 
 interface ActiveFire {
@@ -310,6 +311,7 @@ export class WorldInteractionSystem {
   private readonly _shardBuf: StoneShardRecord[] = [];
   private readonly _trunkBuf: FallenTrunkRecord[] = [];
   private readonly _tmpPos = new THREE.Vector3();
+  private readonly _tmpHit = new THREE.Vector3();
   private readonly _fallAxis = new THREE.Vector3();
 
   public totalLogsCollected = 0;
@@ -600,6 +602,32 @@ export class WorldInteractionSystem {
       }
     }
 
+    // 2c. Check registered Damageable entities (Soul Guardians & future enemies/animals)
+    let bestEntityId = -1;
+    for (let i = 0; i < this.extraTargets.length; i++) {
+      const et = this.extraTargets[i];
+      if (et.damageable.destroyed) continue;
+      et.getPosition(this._tmpHit);
+      const eHit = intersectVerticalCylinder(
+        ox, oy, oz, dx, dy, dz,
+        this._tmpHit.x, this._tmpHit.z,
+        this._tmpHit.y, this._tmpHit.y + et.height,
+        et.radius,
+        bestDist,
+      );
+      if (eHit && eHit.t < bestDist) {
+        bestDist = eHit.t;
+        bestKind = 'entity';
+        bestNx = eHit.nx;
+        bestNy = eHit.ny;
+        bestNz = eHit.nz;
+        bestEntityId = et.damageable.id;
+        bestRockId = -1;
+        bestPlantId = -1;
+        bestTrunkId = -1;
+      }
+    }
+
     // 3. March terrain surface up to current bestDist (with binary refinement)
     const step = 0.85;
     let prevT = 0.5;
@@ -626,6 +654,7 @@ export class WorldInteractionSystem {
         bestPlantId = -1;
         bestTrunkId = -1;
         bestRockId = -1;
+        bestEntityId = -1;
         break;
       }
       prevT = t;
@@ -643,6 +672,7 @@ export class WorldInteractionSystem {
     out.plantId = bestPlantId;
     out.fallenTrunkId = bestTrunkId;
     out.rockId = bestRockId;
+    out.entityId = bestEntityId;
     return out;
   }
 
@@ -655,6 +685,29 @@ export class WorldInteractionSystem {
     if (hit.targetKind === 'terrain') {
       this.effects.spawnHitFlash(hit.hitX, hit.hitY + 0.08, hit.hitZ, 0.42, '#c8f3ff', 0.14);
       this.effects.spawnWoodBurst(hit.hitX, hit.hitY + 0.1, hit.hitZ, 3, '#7d6e58', 2.8);
+      return;
+    }
+
+    if (hit.targetKind === 'entity' && hit.entityId > 0) {
+      for (let i = 0; i < this.extraTargets.length; i++) {
+        const et = this.extraTargets[i];
+        if (et.damageable.id !== hit.entityId || et.damageable.destroyed) continue;
+        const dirX = hit.hitX - playerGX;
+        const dirZ = hit.hitZ - playerGZ;
+        const dLen = Math.hypot(dirX, dirZ) || 1;
+        et.damageable.takeDamage({
+          amount: LIGHTNING_DAMAGE_PER_PULSE,
+          kind: 'lightning',
+          hitX: hit.hitX,
+          hitY: hit.hitY,
+          hitZ: hit.hitZ,
+          dirX: dirX / dLen,
+          dirY: 0.2,
+          dirZ: dirZ / dLen,
+        });
+        this.effects.spawnHitFlash(hit.hitX, hit.hitY, hit.hitZ, 0.56, '#c8f3ff', 0.14);
+        break;
+      }
       return;
     }
 
