@@ -6,6 +6,12 @@
 import { getLakesNearBounds } from '../lakes';
 import { clamp01, fbm2D, hash2D, mix32, smoothstep } from '../noise';
 import { sampleBaseHeightOnly, sampleTerrainFull } from '../terrainMath';
+import {
+  getMagicRuinsNearBounds,
+  RUIN_GRASS_CLEARING_RADIUS,
+  RUIN_PROP_CLEARING_RADIUS,
+  RUIN_TREE_CLEARING_RADIUS,
+} from '../structures/magicRuins';
 import { CHUNK_SIZE, SEA_LEVEL } from '../types';
 import {
   buildChunkEnvironment,
@@ -326,6 +332,24 @@ export function generateChunkVegetation(
     sampleBaseHeightOnly,
   );
 
+  // Query nearby Magic Ruins once per chunk so trees/shrubs/grass leave clean sunlit clearings
+  const chunkRuins = getMagicRuinsNearBounds(
+    worldOriginX - RUIN_TREE_CLEARING_RADIUS,
+    worldOriginX + CHUNK_SIZE + RUIN_TREE_CLEARING_RADIUS,
+    worldOriginZ - RUIN_TREE_CLEARING_RADIUS,
+    worldOriginZ + CHUNK_SIZE + RUIN_TREE_CLEARING_RADIUS,
+    seedHash,
+  );
+  const insideRuinClearing = (wx: number, wz: number, radius: number): boolean => {
+    const rSq = radius * radius;
+    for (let i = 0; i < chunkRuins.length; i++) {
+      const dx = wx - chunkRuins[i].x;
+      const dz = wz - chunkRuins[i].z;
+      if (dx * dx + dz * dz < rSq) return true;
+    }
+    return false;
+  };
+
   const groveSeed = mix32(seedHash ^ 0x39e4a11b);
   const clearingSeed = mix32(seedHash ^ 0x72c08d5f);
   const canopyHashSeed = mix32(seedHash ^ 0x91827364);
@@ -370,6 +394,7 @@ export function generateChunkVegetation(
       const ci = cellZ * VEG_GRID_DIM + cellX;
 
       if (env.inWater[ci] === 1) continue;
+      if (chunkRuins.length > 0 && insideRuinClearing(wx, wz, RUIN_TREE_CLEARING_RADIUS)) continue;
 
       const grove = sampleGrove(wx, wz);
       const chanceRoll = hash2D(gxGlobal, gzGlobal, canopyHashSeed + 37);
@@ -476,6 +501,7 @@ export function generateChunkVegetation(
       const ci = cellZ * VEG_GRID_DIM + cellX;
 
       if (env.inWater[ci] === 1) continue;
+      if (chunkRuins.length > 0 && insideRuinClearing(wx, wz, RUIN_GRASS_CLEARING_RADIUS)) continue;
 
       // Avoid spawning grass/shrubs right inside a tree trunk base
       if (!canopySpacer.canPlace(lx, lz, 1.35)) continue;
@@ -516,6 +542,13 @@ export function generateChunkVegetation(
       }
 
       const sp = chosen.sp;
+      if (
+        chunkRuins.length > 0 &&
+        (sp.category === 'shrub' || sp.category === 'fern') &&
+        insideRuinClearing(wx, wz, RUIN_PROP_CLEARING_RADIUS)
+      ) {
+        continue;
+      }
       if (!underSpacer.canPlace(lx, lz, Math.max(1.8, sp.spacing * 0.82))) continue;
       underSpacer.insert(lx, lz, Math.max(1.8, sp.spacing * 0.82));
 

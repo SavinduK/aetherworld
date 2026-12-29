@@ -9,18 +9,26 @@ export const PLAYER_RADIUS = 0.42;
 const WALK_SPEED = 8.4;
 const SPRINT_SPEED = 18.8;
 const SWIM_SPEED = 5.6;
-const JUMP_VELOCITY = 7.9;
+const JUMP_VELOCITY = 8.2;
+const RUN_JUMP_VELOCITY = 9.0;
 const GRAVITY = 21.0;
 
-/** 45° slope limit: tan(45°) = 1.0, cos(45°) = √2 / 2. */
-const MAX_WALK_SLOPE_TAN = 1.0;
-const MAX_WALK_SLOPE_COS = Math.SQRT1_2;
-const SLOPE_PROBE_EPS = 0.75;
+/** Walkable slope limit (~48°) with generous sliding start (~52°) so modest hills never block or stick. */
+const MAX_WALK_SLOPE_TAN = Math.tan((48 * Math.PI) / 180);
+const MAX_WALK_SLOPE_COS = Math.cos((48 * Math.PI) / 180);
+const SLIDE_START_COS = Math.cos((52 * Math.PI) / 180);
+const SLOPE_PROBE_EPS = 0.85;
 
-const SLIDE_ACCEL_SCALE = 1.15;
-const SLIDE_MAX_SPEED = 14.5;
-const SLIDE_FRICTION = 3.2;
-const JUMP_BUFFER_SEC = 0.1;
+/** Running-jump climb reach & upward scramble assist when pushing into ledges/slopes in mid-air. */
+const WALK_CLIMB_REACH = 0.95;
+const RUN_CLIMB_REACH = 1.55;
+const MAX_CLIMB_SLOPE_COS = Math.cos((68 * Math.PI) / 180);
+
+const SLIDE_ACCEL_SCALE = 0.92;
+const SLIDE_MAX_SPEED = 13.5;
+const SLIDE_FRICTION = 3.6;
+const JUMP_BUFFER_SEC = 0.14;
+const COYOTE_TIME_SEC = 0.14;
 
 interface SlopeSample {
   height: number;
@@ -114,6 +122,8 @@ export class PlayerController {
   private slideVelX = 0;
   private slideVelZ = 0;
   private jumpBufferTimer = 0;
+  private coyoteTimer = 0;
+  private jumpWasSprinting = false;
 
   private walkBobPhase = 0;
   private horizontalSpeed = 0;
@@ -258,6 +268,8 @@ export class PlayerController {
     this.slideVelX = 0;
     this.slideVelZ = 0;
     this.jumpBufferTimer = 0;
+    this.coyoteTimer = 0;
+    this.jumpWasSprinting = false;
     this.isGrounded = true;
     this.isSliding = false;
     this.yaw = yaw;
@@ -300,10 +312,9 @@ export class PlayerController {
 
     const hasMoveInput = Math.abs(forwardInput) > 0.01 || Math.abs(strafeInput) > 0.01;
     this.isMoving = hasMoveInput;
-    this.sprinting =
-      hasMoveInput &&
-      !this.isSliding &&
-      (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || this.touchSprint);
+    const sprintHeld =
+      this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || this.touchSprint;
+    this.sprinting = hasMoveInput && sprintHeld;
 
     // Right-click OR Touch Action button channels the wizard's lightning attack
     this.wantsCast = this.rightMouseHeld || this.touchAction;
@@ -322,15 +333,22 @@ export class PlayerController {
     sampleSlopePlane(this.globalX, this.globalZ, seedHash, lakes, this._curSlope);
 
     const curSurfaceWater = this._curSlope.waterLevel ?? SEA_LEVEL;
-    const curFloor =
+    let curFloor =
       this._curSlope.waterLevel !== null && this._curSlope.height < curSurfaceWater - 1.15
         ? curSurfaceWater - 0.55
         : this._curSlope.height;
     const feetY = this.globalY - EYE_HEIGHT;
+    const curSupportY = getSupportFloorY ? getSupportFloorY(this.globalX, this.globalZ, feetY) : null;
+    const onSupportNow = curSupportY !== null && curSupportY >= curFloor - 0.05;
+    if (onSupportNow && curSupportY !== null) {
+      curFloor = curSupportY;
+    }
+
     const onSteepNow =
       !this.inWater &&
-      this._curSlope.normalY < MAX_WALK_SLOPE_COS &&
-      feetY <= this._curSlope.height + 0.45;
+      !onSupportNow &&
+      this._curSlope.normalY < SLIDE_START_COS &&
+      feetY <= this._curSlope.height + 0.35;
 
     // Compute desired horizontal velocity from input
     const targetSpeed = this.inWater
@@ -361,19 +379,17 @@ export class PlayerController {
     moveVx *= moveScale;
     moveVz *= moveScale;
 
-    // Steep-ground downhill sliding acceleration (when grounded/scraping on slopes > 45°)
+    // Steep-ground downhill sliding acceleration (only on genuinely steep cliffs > 52°)
     if (onSteepNow && this._curSlope.gradMag > 1e-4) {
       this.isSliding = true;
       this.isGrounded = false;
       const gx = this._curSlope.dhdx / this._curSlope.gradMag;
       const gz = this._curSlope.dhdz / this._curSlope.gradMag;
-      // sin(theta) = gradMag / sqrt(gradMag^2 + 1)
       const sinSlope = this._curSlope.gradMag * this._curSlope.normalY;
       const slideAccel = GRAVITY * sinSlope * SLIDE_ACCEL_SCALE;
       this.slideVelX += -gx * slideAccel * dt;
       this.slideVelZ += -gz * slideAccel * dt;
 
-      // Clamp max slide speed
       const sMag = Math.hypot(this.slideVelX, this.slideVelZ);
       if (sMag > SLIDE_MAX_SPEED) {
         const k = SLIDE_MAX_SPEED / sMag;
@@ -389,12 +405,11 @@ export class PlayerController {
         this._curSlope.dhdz,
         this._curSlope.gradMag,
       );
-      // Slight lateral steering attenuation on steep rock/cliff faces
-      moveVx *= 0.72;
-      moveVz *= 0.72;
+      moveVx *= 0.80;
+      moveVz *= 0.80;
     } else {
       this.isSliding = false;
-      const damp = Math.exp(-SLIDE_FRICTION * 2.4 * dt);
+      const damp = Math.exp(-SLIDE_FRICTION * 2.8 * dt);
       this.slideVelX *= damp;
       this.slideVelZ *= damp;
       if (Math.hypot(this.slideVelX, this.slideVelZ) < 0.05) {
@@ -406,65 +421,77 @@ export class PlayerController {
     let vx = moveVx + this.slideVelX;
     let vz = moveVz + this.slideVelZ;
 
-    // Candidate horizontal step + slope contour sliding (blocks walking/jumping up slopes > 45°)
+    // Candidate horizontal step + slope contour sliding + airborne run-jump climbing
     let candX = this.globalX + vx * dt;
     let candZ = this.globalZ + vz * dt;
     const stepDist = Math.hypot(candX - this.globalX, candZ - this.globalZ);
+    let jumpClimbAssist = false;
 
     if (stepDist > 1e-5) {
       sampleSlopePlane(candX, candZ, seedHash, lakes, this._candSlope);
-      const isCandSteep = this._candSlope.normalY < MAX_WALK_SLOPE_COS;
-      const rise = this._candSlope.height - this._curSlope.height;
-      const chordSteep = rise > stepDist * MAX_WALK_SLOPE_TAN + 0.03;
+      const candSupportY = getSupportFloorY ? getSupportFloorY(candX, candZ, feetY) : null;
+      const movingOnSupport = onSupportNow || (candSupportY !== null && candSupportY >= this._candSlope.height - 0.15);
 
-      // Also block airborne horizontal pushes into cliffs so jumping can never scale a steep slope
-      const airborneCliffHit =
-        !this.isGrounded &&
-        feetY <= this._candSlope.height + 1.35 &&
-        (isCandSteep || chordSteep);
+      if (!movingOnSupport) {
+        const isCandSteep = this._candSlope.normalY < MAX_WALK_SLOPE_COS;
+        const rise = this._candSlope.height - this._curSlope.height;
+        // Small allowance prevents natural hill undulations or ripples from blocking normal walking
+        const chordSteep = rise > stepDist * MAX_WALK_SLOPE_TAN + 0.14;
+        const goingUphill =
+          vx * this._candSlope.dhdx + vz * this._candSlope.dhdz > 0 ||
+          vx * this._curSlope.dhdx + vz * this._curSlope.dhdz > 0;
 
-      const goingUphill =
-        vx * this._candSlope.dhdx + vz * this._candSlope.dhdz > 0 ||
-        vx * this._curSlope.dhdx + vz * this._curSlope.dhdz > 0;
+        // While airborne (jumping while running), allow climbing steeper slopes & ledges within reach!
+        const climbActive = !this.isGrounded && hasMoveInput && goingUphill;
+        const climbReach = (this.sprinting || this.jumpWasSprinting) ? RUN_CLIMB_REACH : WALK_CLIMB_REACH;
+        const canJumpClimb =
+          climbActive &&
+          this._candSlope.normalY >= MAX_CLIMB_SLOPE_COS &&
+          feetY + climbReach >= this._candSlope.height;
 
-      if ((isCandSteep && goingUphill && (this.isGrounded || airborneCliffHit)) || (chordSteep && (this.isGrounded || airborneCliffHit))) {
-        // Use the steeper normal's horizontal gradient for clean contour sliding
-        const useCand = this._candSlope.gradMag >= this._curSlope.gradMag;
-        const dhdx = useCand ? this._candSlope.dhdx : this._curSlope.dhdx;
-        const dhdz = useCand ? this._candSlope.dhdz : this._curSlope.dhdz;
-        const gradMag = useCand ? this._candSlope.gradMag : this._curSlope.gradMag;
+        if (canJumpClimb && (isCandSteep || chordSteep)) {
+          // Scramble smoothly up the surface while retaining forward jump momentum
+          jumpClimbAssist = true;
+        } else if (
+          ((isCandSteep && goingUphill) || chordSteep) &&
+          (this.isGrounded || (!this.isGrounded && feetY <= this._candSlope.height + 0.45 && this._candSlope.normalY < MAX_CLIMB_SLOPE_COS))
+        ) {
+          // Slide cleanly along truly steep cliff faces (> 48° grounded, or sheer > 68° walls airborne)
+          const useCand = this._candSlope.gradMag >= this._curSlope.gradMag;
+          const dhdx = useCand ? this._candSlope.dhdx : this._curSlope.dhdx;
+          const dhdz = useCand ? this._candSlope.dhdz : this._curSlope.dhdz;
+          const gradMag = useCand ? this._candSlope.gradMag : this._curSlope.gradMag;
 
-        [vx, vz] = stripUphillComponent(vx, vz, dhdx, dhdz, gradMag);
-        candX = this.globalX + vx * dt;
-        candZ = this.globalZ + vz * dt;
+          [vx, vz] = stripUphillComponent(vx, vz, dhdx, dhdz, gradMag);
+          candX = this.globalX + vx * dt;
+          candZ = this.globalZ + vz * dt;
 
-        // Verify the slid position doesn't still climb > 45° (e.g. inside a concave cliff notch)
-        sampleSlopePlane(candX, candZ, seedHash, lakes, this._candSlope);
-        const slidRise = this._candSlope.height - this._curSlope.height;
-        const slidDist = Math.hypot(candX - this.globalX, candZ - this.globalZ);
-        if (slidDist > 1e-5 && slidRise > slidDist * MAX_WALK_SLOPE_TAN + 0.03) {
-          // Try a tiny second strip against the new gradient before reverting the uphill step
-          const [vx2, vz2] = stripUphillComponent(
-            vx,
-            vz,
-            this._candSlope.dhdx,
-            this._candSlope.dhdz,
-            this._candSlope.gradMag,
-          );
-          const tx = this.globalX + vx2 * dt;
-          const tz = this.globalZ + vz2 * dt;
-          const tH = sampleTerrainFull(tx, tz, seedHash, lakes).height;
-          const tDist = Math.hypot(tx - this.globalX, tz - this.globalZ);
-          if (tDist > 1e-5 && tH - this._curSlope.height <= tDist * MAX_WALK_SLOPE_TAN + 0.03) {
-            candX = tx;
-            candZ = tz;
-            vx = vx2;
-            vz = vz2;
-          } else {
-            candX = this.globalX;
-            candZ = this.globalZ;
-            vx = 0;
-            vz = 0;
+          sampleSlopePlane(candX, candZ, seedHash, lakes, this._candSlope);
+          const slidRise = this._candSlope.height - this._curSlope.height;
+          const slidDist = Math.hypot(candX - this.globalX, candZ - this.globalZ);
+          if (slidDist > 1e-5 && slidRise > slidDist * MAX_WALK_SLOPE_TAN + 0.14) {
+            const [vx2, vz2] = stripUphillComponent(
+              vx,
+              vz,
+              this._candSlope.dhdx,
+              this._candSlope.dhdz,
+              this._candSlope.gradMag,
+            );
+            const tx = this.globalX + vx2 * dt;
+            const tz = this.globalZ + vz2 * dt;
+            const tH = sampleTerrainFull(tx, tz, seedHash, lakes).height;
+            const tDist = Math.hypot(tx - this.globalX, tz - this.globalZ);
+            if (tDist > 1e-5 && tH - this._curSlope.height <= tDist * MAX_WALK_SLOPE_TAN + 0.14) {
+              candX = tx;
+              candZ = tz;
+              vx = vx2;
+              vz = vz2;
+            } else {
+              candX = this.globalX;
+              candZ = this.globalZ;
+              vx = 0;
+              vz = 0;
+            }
           }
         }
       }
@@ -507,12 +534,14 @@ export class PlayerController {
         }
       }
 
-      // Guard: trunk push-out must never force the player into a cliff face > 45°
-      const postH = sampleTerrainFull(candX, candZ, seedHash, lakes).height;
-      const postDist = Math.hypot(candX - this.globalX, candZ - this.globalZ);
-      if (postDist > 0.01 && postH - curFloor > Math.max(0.45, postDist * MAX_WALK_SLOPE_TAN)) {
-        candX = this.globalX;
-        candZ = this.globalZ;
+      // Guard: trunk push-out must never snap the player through a sheer vertical cliff
+      if (!onSupportNow && !jumpClimbAssist) {
+        const postH = sampleTerrainFull(candX, candZ, seedHash, lakes).height;
+        const postDist = Math.hypot(candX - this.globalX, candZ - this.globalZ);
+        if (postDist > 0.01 && postH - curFloor > Math.max(0.75, postDist * MAX_WALK_SLOPE_TAN * 1.25)) {
+          candX = this.globalX;
+          candZ = this.globalZ;
+        }
       }
     }
 
@@ -543,21 +572,46 @@ export class PlayerController {
       !onStone &&
       this._finalSlope.waterLevel !== null &&
       this._finalSlope.height < surfaceWater - 0.25;
-    const steepUnderfoot = !onStone && !this.inWater && this._finalSlope.normalY < MAX_WALK_SLOPE_COS;
+    const steepUnderfoot = !onStone && !this.inWater && this._finalSlope.normalY < SLIDE_START_COS;
 
     const targetEyeY = standingFloor + EYE_HEIGHT;
 
-    // Advance jump input buffer (allows crisp press just before touching down)
+    // Advance jump buffer & coyote time for crisp jumping while running up slopes
     if (this.jumpBufferTimer > 0) {
       this.jumpBufferTimer = Math.max(0, this.jumpBufferTimer - dt);
     }
+    if (this.isGrounded && !steepUnderfoot) {
+      this.coyoteTimer = COYOTE_TIME_SEC;
+    } else if (this.coyoteTimer > 0) {
+      this.coyoteTimer = Math.max(0, this.coyoteTimer - dt);
+    }
 
-    // Jump ONLY when grounded on walkable ground (never mid-air, never while sliding up cliffs)
-    if (this.jumpBufferTimer > 0 && ((this.isGrounded && !steepUnderfoot && !this.isSliding) || this.inWater)) {
-      this.verticalVel = this.inWater ? JUMP_VELOCITY * 0.68 : JUMP_VELOCITY;
+    // Jump when grounded, within brief coyote time, or in water (also allow scramble jump off slope lip while running)
+    const canJumpNow =
+      this.isGrounded ||
+      this.coyoteTimer > 0 ||
+      this.inWater ||
+      (this.sprinting && feetY <= standingFloor + 0.55 && this._finalSlope.normalY >= MAX_CLIMB_SLOPE_COS);
+
+    if (this.jumpBufferTimer > 0 && canJumpNow) {
+      this.verticalVel = this.inWater
+        ? JUMP_VELOCITY * 0.72
+        : this.sprinting
+          ? RUN_JUMP_VELOCITY
+          : JUMP_VELOCITY;
+      this.jumpWasSprinting = this.sprinting;
       this.isGrounded = false;
       this.isSliding = false;
+      this.coyoteTimer = 0;
       this.jumpBufferTimer = 0;
+    }
+
+    // Gentle upward scramble boost when running & jumping into a climbable slope/ledge
+    if (jumpClimbAssist && !this.isGrounded) {
+      const climbLift = (this.sprinting || this.jumpWasSprinting) ? 5.8 : 4.2;
+      if (this.verticalVel < climbLift) {
+        this.verticalVel = climbLift;
+      }
     }
 
     // Gravity & ground landing
@@ -567,8 +621,8 @@ export class PlayerController {
 
       if (this.globalY <= targetEyeY) {
         this.globalY = targetEyeY;
-        if (steepUnderfoot) {
-          // Landed on a cliff/slope > 45°: enter slide instead of allowing jump-climbing
+        if (steepUnderfoot && !(this.sprinting && hasMoveInput)) {
+          // Slide on sheer slopes (> 52°) unless actively running up via climb
           this.verticalVel = 0;
           this.isGrounded = false;
           this.isSliding = true;
@@ -576,25 +630,25 @@ export class PlayerController {
           this.verticalVel = 0;
           this.isGrounded = true;
           this.isSliding = false;
+          this.jumpWasSprinting = false;
         }
       }
-    } else if (steepUnderfoot) {
-      // Walked onto a steep lip: detach into sliding immediately
+    } else if (steepUnderfoot && !(this.sprinting && hasMoveInput)) {
       this.isGrounded = false;
       this.isSliding = true;
       this.verticalVel = 0;
       this.globalY = THREE.MathUtils.damp(this.globalY, targetEyeY, 16, dt);
     } else {
       // Snap cleanly if walking off a sharp ledge so gravity takes over naturally
-      if (this.globalY - targetEyeY > 0.65) {
+      if (this.globalY - targetEyeY > 0.75) {
         this.isGrounded = false;
         this.verticalVel = 0;
       } else {
-        const followRate = this.sprinting ? 14 : 11;
+        const followRate = this.sprinting ? 16 : 12;
         this.globalY = THREE.MathUtils.damp(this.globalY, targetEyeY, followRate, dt);
       }
-      if (this.globalY < this._finalSlope.height + 0.95) {
-        this.globalY = this._finalSlope.height + 0.95;
+      if (this.globalY < standingFloor + 0.95) {
+        this.globalY = standingFloor + 0.95;
       }
     }
 

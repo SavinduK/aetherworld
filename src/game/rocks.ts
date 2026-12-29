@@ -3,6 +3,7 @@ import { sampleBiomes } from './biomes';
 import { getLakesNearBounds } from './lakes';
 import { fbm2D, hash2D, mix32, smoothstep } from './noise';
 import { sampleBaseHeightOnly, sampleSlope, sampleTerrainFull } from './terrainMath';
+import { getMagicRuinsNearBounds, RUIN_PROP_CLEARING_RADIUS } from './structures/magicRuins';
 import { BiomeId, CHUNK_SIZE, SEA_LEVEL, SolidCollider } from './types';
 
 const ROCK_VARIATIONS = 4;
@@ -209,6 +210,14 @@ function generateChunkRocks(cx: number, cz: number, seedHash: number): ChunkRock
     sampleBaseHeightOnly,
   );
 
+  const chunkRuins = getMagicRuinsNearBounds(
+    worldOriginX - RUIN_PROP_CLEARING_RADIUS,
+    worldOriginX + CHUNK_SIZE + RUIN_PROP_CLEARING_RADIUS,
+    worldOriginZ - RUIN_PROP_CLEARING_RADIUS,
+    worldOriginZ + CHUNK_SIZE + RUIN_PROP_CLEARING_RADIUS,
+    seedHash,
+  );
+
   const rockSeed = mix32(seedHash ^ 0x6c8e9cf5);
   const clusterSeed = mix32(seedHash ^ 0x2f6e2b1d);
   const baseId = mix32((cx * 83492791) ^ (cz * 2971215073) ^ rockSeed);
@@ -231,6 +240,19 @@ function generateChunkRocks(cx: number, cz: number, seedHash: number): ChunkRock
 
       const wx = worldOriginX + lx;
       const wz = worldOriginZ + lz;
+      if (chunkRuins.length > 0) {
+        let insideRuin = false;
+        const rSq = RUIN_PROP_CLEARING_RADIUS * RUIN_PROP_CLEARING_RADIUS;
+        for (let i = 0; i < chunkRuins.length; i++) {
+          const dx = wx - chunkRuins[i].x;
+          const dz = wz - chunkRuins[i].z;
+          if (dx * dx + dz * dz < rSq) {
+            insideRuin = true;
+            break;
+          }
+        }
+        if (insideRuin) continue;
+      }
       const sample = sampleTerrainFull(wx, wz, seedHash, chunkLakes);
       if (sample.inLake || sample.height < SEA_LEVEL + 0.35) continue;
 

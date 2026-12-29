@@ -4,9 +4,11 @@ import { sampleBiomes } from './biomes';
 import { ChunkManager } from './chunkManager';
 import { LightningAttack } from './lightningAttack';
 import { hashSeed } from './noise';
-import { PlayerController } from './player';
+import { EYE_HEIGHT, PlayerController } from './player';
 import { createRenderRig, RenderRig } from './rendering';
-import { findScenicSpawn, sampleSlope, sampleTerrainFull } from './terrainMath';
+import { sampleSlope, sampleTerrainFull } from './terrainMath';
+import { getSpawnMagicRuin } from './structures/magicRuins';
+import { MagicRuinRenderer } from './structures/ruinRenderer';
 import {
   CHUNK_SIZE,
   DEFAULT_LOAD_RADIUS,
@@ -52,6 +54,7 @@ export class TerrainEngine {
   private readonly chunkManager: ChunkManager;
   private readonly vegetation: VegetationRenderer;
   private readonly rocks: RockRenderer;
+  private readonly ruins: MagicRuinRenderer;
   private readonly interaction: WorldInteractionSystem;
   private readonly player: PlayerController;
   private readonly wizardHands: WizardHands;
@@ -76,6 +79,10 @@ export class TerrainEngine {
 
   private spawnX = 0;
   private spawnZ = 0;
+  private spawnYaw = 0;
+  private spawnPlatformY = 0;
+  private ruinCenterX = 0;
+  private ruinCenterZ = 0;
   private titleOrbitAngle = 0.65;
 
   private rafId = 0;
@@ -154,6 +161,12 @@ export class TerrainEngine {
       this.seedHash,
       this.loadRadius,
       this.rig.isMobile,
+    );
+
+    this.ruins = new MagicRuinRenderer(
+      this.rig.scene,
+      this.seedHash,
+      this.rig.renderer.capabilities.getMaxAnisotropy(),
     );
 
     this.audio = new TerrainAudio();
@@ -352,7 +365,8 @@ export class TerrainEngine {
     this.isCasting = false;
     this.pulseCooldown = 0;
     this.rebaseToWorld(this.spawnX, this.spawnZ);
-    this.player.teleport(this.spawnX, this.spawnZ, this.seedHash, -0.35, -0.04);
+    this.player.teleport(this.spawnX, this.spawnZ, this.seedHash, this.spawnYaw, -0.14);
+    this.player.globalY = Math.max(this.player.globalY, this.spawnPlatformY + 0.02 + EYE_HEIGHT);
     this.chunkManager.update(this.player.globalX, this.player.globalZ);
     this.emitHud();
   }
@@ -361,18 +375,26 @@ export class TerrainEngine {
     this.seed = seedStr;
     this.seedHash = hashSeed(seedStr);
 
-    const spawn = findScenicSpawn(this.seedHash);
-    this.spawnX = spawn.x;
-    this.spawnZ = spawn.z;
+    const spawnRuin = getSpawnMagicRuin(this.seedHash);
+    this.ruinCenterX = spawnRuin.x;
+    this.ruinCenterZ = spawnRuin.z;
+    this.spawnX = spawnRuin.spawnPlayerX;
+    this.spawnZ = spawnRuin.spawnPlayerZ;
+    this.spawnYaw = spawnRuin.spawnPlayerYaw;
+    this.spawnPlatformY = spawnRuin.platformY;
+    this.titleOrbitAngle = spawnRuin.rotationY + Math.PI * 0.85;
 
-    const originX = Math.floor(spawn.x / CHUNK_SIZE) * CHUNK_SIZE;
-    const originZ = Math.floor(spawn.z / CHUNK_SIZE) * CHUNK_SIZE;
+    const originX = Math.floor(spawnRuin.x / CHUNK_SIZE) * CHUNK_SIZE;
+    const originZ = Math.floor(spawnRuin.z / CHUNK_SIZE) * CHUNK_SIZE;
 
     this.chunkManager.resetSeed(this.seedHash, originX, originZ);
     this.vegetation.resetSeed(this.seedHash);
     this.rocks.resetSeed(this.seedHash);
+    this.ruins.resetSeed(this.seedHash);
     this.interaction.resetSeed(this.seedHash);
-    this.player.teleport(spawn.x, spawn.z, this.seedHash, -0.35, -0.06);
+    this.player.teleport(this.spawnX, this.spawnZ, this.seedHash, this.spawnYaw, -0.14);
+    this.player.globalY = Math.max(this.player.globalY, this.spawnPlatformY + 0.02 + EYE_HEIGHT);
+    this.ruins.update(this.elapsed, this.player.globalX, this.player.globalZ, originX, originZ);
     this.chunkManager.update(this.player.globalX, this.player.globalZ);
 
     this.rig.updateSunFollow(
@@ -405,18 +427,18 @@ export class TerrainEngine {
   }
 
   private updateTitleCamera(dt: number): void {
-    this.titleOrbitAngle += dt * 0.048;
-    const orbitRadius = 115;
-    const gx = this.spawnX + Math.cos(this.titleOrbitAngle) * orbitRadius;
-    const gz = this.spawnZ + Math.sin(this.titleOrbitAngle) * orbitRadius;
+    this.titleOrbitAngle += dt * 0.085;
+    const orbitRadius = 26;
+    const gx = this.ruinCenterX + Math.cos(this.titleOrbitAngle) * orbitRadius;
+    const gz = this.ruinCenterZ + Math.sin(this.titleOrbitAngle) * orbitRadius;
     const localX = gx - this.chunkManager.originX;
     const localZ = gz - this.chunkManager.originZ;
     const camGround = sampleTerrainFull(gx, gz, this.seedHash).height;
-    const camY = Math.max(camGround + 28, 52);
+    const camY = Math.max(camGround + 7.5, this.spawnPlatformY + 9.5);
 
-    const lookX = this.spawnX - this.chunkManager.originX;
-    const lookZ = this.spawnZ - this.chunkManager.originZ;
-    const lookY = sampleTerrainFull(this.spawnX, this.spawnZ, this.seedHash).height + 8;
+    const lookX = this.ruinCenterX - this.chunkManager.originX;
+    const lookZ = this.ruinCenterZ - this.chunkManager.originZ;
+    const lookY = this.spawnPlatformY + 1.6;
 
     this.rig.camera.position.set(localX, camY, localZ);
     this.rig.camera.lookAt(lookX, lookY, lookZ);
@@ -571,6 +593,13 @@ export class TerrainEngine {
         this._colliderPool,
         colliderCount,
       );
+      colliderCount = this.ruins.appendColliders(
+        this.player.globalX,
+        this.player.globalZ,
+        6.0,
+        this._colliderPool,
+        colliderCount,
+      );
 
       this.player.update(
         dt,
@@ -582,7 +611,13 @@ export class TerrainEngine {
         shakeY,
         this._colliderPool,
         colliderCount,
-        (gx, gz, feetY) => this.rocks.getTopSurfaceY(gx, gz, feetY),
+        (gx, gz, feetY) => {
+          const rockY = this.rocks.getTopSurfaceY(gx, gz, feetY);
+          const ruinY = this.ruins.getSupportFloorY(gx, gz, feetY);
+          if (rockY === null) return ruinY;
+          if (ruinY === null) return rockY;
+          return Math.max(rockY, ruinY);
+        },
       );
       this.checkFloatingOrigin();
       this.chunkManager.update(this.player.globalX, this.player.globalZ);
@@ -674,6 +709,14 @@ export class TerrainEngine {
       this.chunkManager.originZ,
     );
 
+    this.ruins.update(
+      this.elapsed,
+      this.mode === 'title' ? this.ruinCenterX : this.player.globalX,
+      this.mode === 'title' ? this.ruinCenterZ : this.player.globalZ,
+      this.chunkManager.originX,
+      this.chunkManager.originZ,
+    );
+
     this.interaction.update(
       dt,
       this.elapsed,
@@ -743,6 +786,7 @@ export class TerrainEngine {
     this.lightning.dispose();
     this.wizardHands.dispose();
     this.interaction.dispose();
+    this.ruins.dispose();
     this.rocks.dispose();
     this.vegetation.dispose();
     this.chunkManager.dispose();
