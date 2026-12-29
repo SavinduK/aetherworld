@@ -27,6 +27,10 @@ export interface RenderRig {
   ) => void;
   updateFogForRadius: (loadRadiusChunks: number) => { near: number; far: number };
   updateUndergroundAtmosphere: (undergroundFactor: number) => void;
+  updateTimeOfDay: (
+    timeOfDay: number,
+    undergroundFactor: number,
+  ) => { isNight: boolean; phase: 'dawn' | 'day' | 'dusk' | 'night' };
   renderFrame: () => void;
   setRuinHoles: (
     holes: ReadonlyArray<{
@@ -129,15 +133,24 @@ function createGradientSkyDome(
 
         // Crisp sun glow and soft disc
         float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
-        float hazeGlow = pow(sunDot, 6.0) * 0.22 * (1.0 - smoothstep(0.0, 0.65, max(y, 0.0)) * 0.4);
-        float halo = pow(sunDot, 52.0) * 0.42;
-        float disc = smoothstep(0.9985, 0.9993, sunDot) * 1.1;
+        float sunVis = smoothstep(-0.08, 0.12, uSunDir.y);
+        float hazeGlow = pow(sunDot, 6.0) * 0.22 * (1.0 - smoothstep(0.0, 0.65, max(y, 0.0)) * 0.4) * sunVis;
+        float halo = pow(sunDot, 52.0) * 0.42 * sunVis;
+        float disc = smoothstep(0.9985, 0.9993, sunDot) * 1.1 * sunVis;
 
         sky += uSunColor * (hazeGlow + halo + disc);
 
+        // Soft luminous moon disc opposite the sun during dusk/night
+        vec3 moonDir = -normalize(uSunDir);
+        float moonVis = smoothstep(-0.04, 0.18, moonDir.y);
+        float moonDot = max(dot(dir, moonDir), 0.0);
+        float moonHalo = pow(moonDot, 36.0) * 0.22 * moonVis;
+        float moonDisc = smoothstep(0.9989, 0.99935, moonDot) * 0.92 * moonVis;
+        sky += vec3(0.82, 0.90, 1.0) * (moonHalo + moonDisc);
+
         // Clean subtle distant horizon band
         float horizonBand = exp(-abs(y) * 18.0) * 0.14;
-        sky = mix(sky, vec3(0.96, 0.94, 0.88), horizonBand * (0.35 + 0.65 * sunDot));
+        sky = mix(sky, uHorizon * 1.08, horizonBand * (0.35 + 0.65 * sunDot * sunVis));
 
         gl_FragColor = vec4(sky, 1.0);
       }
@@ -152,6 +165,41 @@ function createGradientSkyDome(
   mesh.frustumCulled = false;
   mesh.renderOrder = -10;
   return mesh;
+}
+
+/** Lightweight twinkling starfield dome shown smoothly during dusk and night. */
+function createStarField(): { points: THREE.Points; material: THREE.PointsMaterial } {
+  const count = 480;
+  const positions = new Float32Array(count * 3);
+  let s = 133791;
+  const rand = () => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+  for (let i = 0; i < count; i++) {
+    const u = rand() * Math.PI * 2;
+    const v = 0.12 + rand() * 0.88; // keep stars above horizon
+    const r = Math.sqrt(Math.max(0, 1 - v * v));
+    const dist = 3600;
+    positions[i * 3] = Math.cos(u) * r * dist;
+    positions[i * 3 + 1] = v * dist;
+    positions[i * 3 + 2] = Math.sin(u) * r * dist;
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  const material = new THREE.PointsMaterial({
+    color: '#dceaff',
+    size: 16,
+    sizeAttenuation: true,
+    transparent: true,
+    opacity: 0,
+    depthWrite: false,
+    fog: false,
+  });
+  const points = new THREE.Points(geo, material);
+  points.frustumCulled = false;
+  points.renderOrder = -9;
+  return { points, material };
 }
 
 /**
@@ -369,6 +417,8 @@ export function createRenderRig(container: HTMLElement): RenderRig {
 
   const skyMesh = createGradientSkyDome(sunDir, fogColor);
   scene.add(skyMesh);
+  const { points: starPoints, material: starMat } = createStarField();
+  scene.add(starPoints);
 
   // Smooth vertex-colored terrain material with subtle seamless procedural grain & micro-bump
   const MAX_RUIN_HOLES = 8;
@@ -493,11 +543,41 @@ export function createRenderRig(container: HTMLElement): RenderRig {
     return { near: outdoorFogNear, far: outdoorFogFar };
   };
 
+  // Day/night palette (slow 480 s cycle starting at bright golden afternoon so opening frames match existing look)
+  const dayZenith = new THREE.Color('#3b79c2');
+  const dayMid = new THREE.Color('#7db8e8');
+  const dayHorizon = new THREE.Color('#cce2f0');
+  const dayGround = new THREE.Color('#c9dce8');
+  const daySunColor = new THREE.Color('#ffe4b5');
+  const daySunGlow = new THREE.Color('#fff0c8');
+  const dayHemiSky = new THREE.Color('#a6d2f8');
+
+  const duskZenith = new THREE.Color('#2d3f6e');
+  const duskMid = new THREE.Color('#7a5b82');
+  const duskHorizon = new THREE.Color('#e89f72');
+  const duskSunColor = new THREE.Color('#ffaa66');
+
+  const nightZenith = new THREE.Color('#091326');
+  const nightMid = new THREE.Color('#132445');
+  const nightHorizon = new THREE.Color('#213659');
+  const nightGround = new THREE.Color('#182842');
+  const nightSunColor = new THREE.Color('#8fb2e8');
+  const nightHemiSky = new THREE.Color('#38578a');
+
+  const tmpSkyZenith = new THREE.Color();
+  const tmpSkyMid = new THREE.Color();
+  const tmpSkyHorizon = new THREE.Color();
+  const tmpSkyGround = new THREE.Color();
+  const tmpSunColor = new THREE.Color();
+  const tmpHemiSky = new THREE.Color();
+  const baseSunDir = sunDir.clone().normalize();
+  const skyUniforms = (skyMesh.material as THREE.ShaderMaterial).uniforms;
+
   const updateUndergroundAtmosphere = (ug: number): void => {
     const t = Math.max(0, Math.min(1, ug));
     currentUnderground = t;
 
-    // Blend sky background & fog smoothly between sunlit outdoors and dark-navy sanctuary
+    // Blend sky background & fog smoothly between current outdoor sky and dark-navy sanctuary
     if (scene.background instanceof THREE.Color) {
       scene.background.lerpColors(fogColor, chamberFogColor, t);
     }
@@ -511,6 +591,65 @@ export function createRenderRig(container: HTMLElement): RenderRig {
       bloomPass.strength = 0.18 + 0.28 * t;
       bloomPass.threshold = 1.04 - 0.16 * t;
     }
+  };
+
+  const updateTimeOfDay = (
+    timeOfDay: number,
+    undergroundFactor: number,
+  ): { isNight: boolean; phase: 'dawn' | 'day' | 'dusk' | 'night' } => {
+    // timeOfDay in [0, 1): 0.0 = midnight, 0.25 = 06:00, 0.5 = noon, 0.75 = 18:00
+    const hour = (((timeOfDay % 1) + 1) % 1) * 24;
+    const angle = (timeOfDay - 0.25) * Math.PI * 2; // sunrise 06:00 (0), noon 12:00 (+PI/2), sunset 18:00 (PI)
+    const elev = Math.sin(angle); // -1 midnight .. +1 midday
+    const dayFactor = THREE.MathUtils.smoothstep(elev, -0.18, 0.26);
+    const duskFactor = Math.max(0, 1 - Math.abs(elev) / 0.26) * 0.78;
+
+    const isNight = hour >= 19.5 || hour < 5.5;
+    let phase: 'dawn' | 'day' | 'dusk' | 'night' = 'day';
+    if (isNight) phase = 'night';
+    else if (hour < 7.5) phase = 'dawn';
+    else if (hour >= 17.5) phase = 'dusk';
+
+    // Arc sun across sky (shadow light stays above horizon using sun or moonlight vector)
+    const sx = Math.cos(angle) * 0.78;
+    const sy = elev;
+    const sz = baseSunDir.z * 0.65;
+    skyUniforms.uSunDir.value.set(sx, sy, sz).normalize();
+
+    if (elev >= 0) {
+      sunDir.set(sx, Math.max(0.28, sy), sz).normalize();
+    } else {
+      sunDir.set(-sx, Math.max(0.32, -sy), -sz).normalize();
+    }
+
+    tmpSkyZenith.lerpColors(nightZenith, dayZenith, dayFactor).lerp(duskZenith, duskFactor);
+    tmpSkyMid.lerpColors(nightMid, dayMid, dayFactor).lerp(duskMid, duskFactor);
+    tmpSkyHorizon.lerpColors(nightHorizon, dayHorizon, dayFactor).lerp(duskHorizon, duskFactor);
+    tmpSkyGround.lerpColors(nightGround, dayGround, dayFactor);
+    tmpSunColor.lerpColors(nightSunColor, daySunColor, dayFactor).lerp(duskSunColor, duskFactor * 0.68);
+    tmpHemiSky.lerpColors(nightHemiSky, dayHemiSky, dayFactor);
+
+    skyUniforms.uZenith.value.copy(tmpSkyZenith);
+    skyUniforms.uMidSky.value.copy(tmpSkyMid);
+    skyUniforms.uHorizon.value.copy(tmpSkyHorizon);
+    skyUniforms.uGround.value.copy(tmpSkyGround);
+    skyUniforms.uSunColor.value.lerpColors(nightSunColor, daySunGlow, dayFactor);
+
+    fogColor.copy(tmpSkyHorizon);
+    sunLight.color.copy(tmpSunColor);
+    hemiLight.color.copy(tmpHemiSky);
+
+    const ug = Math.max(0, Math.min(1, undergroundFactor));
+    starPoints.position.copy(skyMesh.position);
+    starPoints.visible = ug < 0.85 && dayFactor < 0.65;
+    starMat.opacity = Math.max(0, 1 - dayFactor * 1.9) * (1 - ug) * 0.92;
+
+    const outdoorSunInt = 0.78 + 1.77 * dayFactor;
+    const outdoorHemiInt = 0.42 + 0.36 * dayFactor;
+    sunLight.intensity = outdoorSunInt * (1 - ug * 0.90);
+    hemiLight.intensity = outdoorHemiInt * (1 - ug * 0.42);
+    updateUndergroundAtmosphere(ug);
+    return { isNight, phase };
   };
 
   const renderFrame = (): void => {
@@ -552,6 +691,8 @@ export function createRenderRig(container: HTMLElement): RenderRig {
     if (skyMesh.material instanceof THREE.Material) {
       skyMesh.material.dispose();
     }
+    starPoints.geometry.dispose();
+    starMat.dispose();
     envTex.dispose();
     renderer.dispose();
     if (renderer.domElement.parentElement === container) {
@@ -575,6 +716,7 @@ export function createRenderRig(container: HTMLElement): RenderRig {
     updateBiomeGroundBounce,
     updateFogForRadius,
     updateUndergroundAtmosphere,
+    updateTimeOfDay,
     renderFrame,
     setRuinHoles,
     resize,

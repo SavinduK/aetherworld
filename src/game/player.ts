@@ -126,6 +126,8 @@ export class PlayerController {
   private jumpBufferTimer = 0;
   private coyoteTimer = 0;
   private jumpWasSprinting = false;
+  private slowTimer = 0;
+  private slowMult = 1.0;
 
   private walkBobPhase = 0;
   private horizontalSpeed = 0;
@@ -187,6 +189,11 @@ export class PlayerController {
 
   public setTouchBlock(active: boolean): void {
     this.touchBlock = active;
+  }
+
+  public applySlow(duration: number, mult = 0.55): void {
+    this.slowTimer = Math.max(this.slowTimer, duration);
+    this.slowMult = Math.min(this.slowMult, mult);
   }
 
   public attach(domElement: HTMLElement): void {
@@ -292,6 +299,8 @@ export class PlayerController {
     this.jumpBufferTimer = 0;
     this.coyoteTimer = 0;
     this.jumpWasSprinting = false;
+    this.slowTimer = 0;
+    this.slowMult = 1.0;
     this.isGrounded = true;
     this.isSliding = false;
     this.yaw = yaw;
@@ -382,12 +391,20 @@ export class PlayerController {
       this._curSlope.normalY < SLIDE_START_COS &&
       feetY <= this._curSlope.height + 0.35;
 
+    if (this.slowTimer > 0) {
+      this.slowTimer = Math.max(0, this.slowTimer - dt);
+      if (this.slowTimer <= 0) {
+        this.slowMult = 1.0;
+      }
+    }
+
     // Compute desired horizontal velocity from input
-    const targetSpeed = this.inWater
+    const baseSpeed = this.inWater
       ? SWIM_SPEED * (this.sprinting ? 1.35 : 1)
       : this.sprinting
         ? SPRINT_SPEED
         : WALK_SPEED;
+    const targetSpeed = baseSpeed * (this.slowTimer > 0 ? this.slowMult : 1.0);
 
     let moveVx = 0;
     let moveVz = 0;

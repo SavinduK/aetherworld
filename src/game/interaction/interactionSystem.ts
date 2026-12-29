@@ -382,6 +382,15 @@ export class WorldInteractionSystem {
     }
   }
 
+  public getActiveFires(out: Array<{ x: number; z: number; radius: number }>): number {
+    out.length = 0;
+    for (let i = 0; i < this.activeFires.length; i++) {
+      const f = this.activeFires[i];
+      out.push({ x: f.x, z: f.z, radius: f.radius });
+    }
+    return out.length;
+  }
+
   public resetSeed(seedHash: number): void {
     this.seedHash = seedHash;
     this.store.clear();

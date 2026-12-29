@@ -27,6 +27,10 @@ const INITIAL_HUD: GameHudState = {
   isBlocking: false,
   mainHandSpell: 'shock',
   offHandSpell: 'shock',
+  timeOfDay: 14.5 / 24,
+  clockText: '14:30',
+  timePhase: 'day',
+  isNight: false,
 };
 
 const INITIAL_SKILLS: SkillTreeSnapshot = {

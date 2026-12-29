@@ -1,4 +1,4 @@
-import { Pause, Volume2, VolumeX } from 'lucide-react';
+import { Moon, Pause, Sun, Sunrise, Sunset, Volume2, VolumeX } from 'lucide-react';
 import { GameHudState } from '../game/types';
 
 interface HudOverlayProps {
@@ -169,6 +169,22 @@ export function HudOverlay({
         </div>
 
         <div className="pointer-events-auto flex items-center gap-2">
+          <div
+            className="flex h-10 items-center gap-2 rounded-md border border-[#f5d080]/26 bg-[#14212a]/80 px-3 text-xs font-semibold tracking-wider text-[#f4f1e6] shadow-[0_4px_12px_rgba(8,14,20,0.28)]"
+            aria-label={`Time ${hud.clockText} (${hud.timePhase})`}
+          >
+            {hud.timePhase === 'night' ? (
+              <Moon className="h-3.5 w-3.5 text-[#a9c8ff]" aria-hidden="true" />
+            ) : hud.timePhase === 'dawn' ? (
+              <Sunrise className="h-3.5 w-3.5 text-[#ffbe85]" aria-hidden="true" />
+            ) : hud.timePhase === 'dusk' ? (
+              <Sunset className="h-3.5 w-3.5 text-[#ff9b70]" aria-hidden="true" />
+            ) : (
+              <Sun className="h-3.5 w-3.5 text-[#ffd978]" aria-hidden="true" />
+            )}
+            <span className="tabular-nums">{hud.clockText}</span>
+          </div>
+
           <button
             type="button"
             onClick={onToggleMute}

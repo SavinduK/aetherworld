@@ -122,6 +122,10 @@ export interface GameHudState {
   isBlocking: boolean;
   mainHandSpell: 'shock';
   offHandSpell: 'shock' | 'shield';
+  timeOfDay: number;
+  clockText: string;
+  timePhase: 'dawn' | 'day' | 'dusk' | 'night';
+  isNight: boolean;
 }
 
 export interface SolidCollider {
