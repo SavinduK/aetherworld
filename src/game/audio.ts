@@ -281,6 +281,62 @@ export class TerrainAudio {
     osc.stop(now + 0.17);
   }
 
+  public playStoneHit(strength = 0.75): void {
+    if (this.muted || !this.ctx || !this.masterGain || !this.noiseBuffer) return;
+    if (this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(1450 + strength * 420, now);
+    bp.Q.value = 1.9;
+
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.18 * strength, now);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.08);
+    src.connect(bp);
+    bp.connect(g);
+    g.connect(this.masterGain);
+    src.start(now, (now * 2.3) % 1.1, 0.1);
+
+    const clink = this.ctx.createOscillator();
+    clink.type = 'triangle';
+    clink.frequency.setValueAtTime(720 + strength * 160, now);
+    clink.frequency.exponentialRampToValueAtTime(240, now + 0.075);
+    const cg = this.ctx.createGain();
+    cg.gain.setValueAtTime(0.12 * strength, now);
+    cg.gain.exponentialRampToValueAtTime(0.0001, now + 0.08);
+    clink.connect(cg);
+    cg.connect(this.masterGain);
+    clink.start(now);
+    clink.stop(now + 0.085);
+  }
+
+  public playStoneBreak(strength = 0.9): void {
+    if (this.muted || !this.ctx || !this.masterGain || !this.noiseBuffer) return;
+    if (this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(980, now);
+    filter.frequency.exponentialRampToValueAtTime(180, now + 0.28);
+
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.28 * strength, now);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.30);
+    src.connect(filter);
+    filter.connect(g);
+    g.connect(this.masterGain);
+    src.start(now, 0.35, 0.32);
+  }
+
   public dispose(): void {
     if (this.ctx) {
       this.ctx.close().catch(() => {});

@@ -64,15 +64,31 @@ export interface LogPickupRecord {
   collected: boolean;
 }
 
+export interface StoneShardRecord {
+  id: number;
+  x: number;
+  y: number;
+  z: number;
+  rotX: number;
+  rotY: number;
+  rotZ: number;
+  scale: number;
+  colorHex: string;
+  settled: boolean;
+  collected: boolean;
+}
+
 export interface ChunkInteractionState {
   cx: number;
   cz: number;
   removedPlantIds: Set<number>;
+  removedRockIds: Set<number>;
   stumps: StumpRecord[];
   ashPatches: AshRecord[];
   scorchMarks: ScorchRecord[];
   fallenTrunks: FallenTrunkRecord[];
   logs: LogPickupRecord[];
+  shards: StoneShardRecord[];
 }
 
 export function chunkStateKey(cx: number, cz: number): string {
@@ -87,13 +103,14 @@ export function worldToChunkCoords(gx: number, gz: number): { cx: number; cz: nu
 }
 
 /**
- * Persistent per-chunk record of destroyed/burnt vegetation, scorch marks,
- * cut stumps, fallen trunks, and dropped/collected logs so nothing resets
- * when chunks unload and the player returns later.
+ * Persistent per-chunk record of destroyed/burnt vegetation, broken rocks,
+ * scorch marks, cut stumps, fallen trunks, dropped/collected logs, and stone shards
+ * so nothing resets when chunks unload and the player returns later.
  */
 export class WorldInteractionStore {
   private readonly chunks = new Map<string, ChunkInteractionState>();
-  private readonly globalRemovedIds = new Set<number>();
+  private readonly globalRemovedPlantIds = new Set<number>();
+  private readonly globalRemovedRockIds = new Set<number>();
   private nextObjectId = 1;
 
   public allocateId(): number {
@@ -102,7 +119,8 @@ export class WorldInteractionStore {
 
   public clear(): void {
     this.chunks.clear();
-    this.globalRemovedIds.clear();
+    this.globalRemovedPlantIds.clear();
+    this.globalRemovedRockIds.clear();
     this.nextObjectId = 1;
   }
 
@@ -118,11 +136,13 @@ export class WorldInteractionStore {
         cx,
         cz,
         removedPlantIds: new Set<number>(),
+        removedRockIds: new Set<number>(),
         stumps: [],
         ashPatches: [],
         scorchMarks: [],
         fallenTrunks: [],
         logs: [],
+        shards: [],
       };
       this.chunks.set(key, st);
     }
@@ -135,13 +155,23 @@ export class WorldInteractionStore {
   }
 
   public isPlantRemoved(plantId: number): boolean {
-    return this.globalRemovedIds.has(plantId);
+    return this.globalRemovedPlantIds.has(plantId);
   }
 
   public markPlantRemoved(plantId: number, gx: number, gz: number): void {
     const st = this.ensureChunkForWorld(gx, gz);
     st.removedPlantIds.add(plantId);
-    this.globalRemovedIds.add(plantId);
+    this.globalRemovedPlantIds.add(plantId);
+  }
+
+  public isRockRemoved(rockId: number): boolean {
+    return this.globalRemovedRockIds.has(rockId);
+  }
+
+  public markRockRemoved(rockId: number, gx: number, gz: number): void {
+    const st = this.ensureChunkForWorld(gx, gz);
+    st.removedRockIds.add(rockId);
+    this.globalRemovedRockIds.add(rockId);
   }
 
   public addStump(rec: StumpRecord): void {
@@ -163,6 +193,22 @@ export class WorldInteractionStore {
     st.scorchMarks.push(rec);
   }
 
+  /** Remove all lingering scorch marks belonging to a dropped/felled tree. */
+  public removeScorchForPlant(plantId: number, gx: number, gz: number): void {
+    const { cx, cz } = worldToChunkCoords(gx, gz);
+    for (let dz = -1; dz <= 1; dz++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const st = this.chunks.get(chunkStateKey(cx + dx, cz + dz));
+        if (!st || st.scorchMarks.length === 0) continue;
+        for (let i = st.scorchMarks.length - 1; i >= 0; i--) {
+          if (st.scorchMarks[i].plantId === plantId) {
+            st.scorchMarks.splice(i, 1);
+          }
+        }
+      }
+    }
+  }
+
   public addFallenTrunk(rec: FallenTrunkRecord): void {
     const st = this.ensureChunkForWorld(rec.baseX, rec.baseZ);
     st.fallenTrunks.push(rec);
@@ -171,6 +217,11 @@ export class WorldInteractionStore {
   public addLog(rec: LogPickupRecord): void {
     const st = this.ensureChunkForWorld(rec.x, rec.z);
     st.logs.push(rec);
+  }
+
+  public addShard(rec: StoneShardRecord): void {
+    const st = this.ensureChunkForWorld(rec.x, rec.z);
+    st.shards.push(rec);
   }
 
   public values(): IterableIterator<ChunkInteractionState> {

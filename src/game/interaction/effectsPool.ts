@@ -3,6 +3,7 @@ import {
   AshRecord,
   LogPickupRecord,
   ScorchRecord,
+  StoneShardRecord,
   StumpRecord,
 } from './worldState';
 
@@ -10,6 +11,7 @@ const MAX_STUMPS = 140;
 const MAX_SCORCH = 180;
 const MAX_ASH = 160;
 const MAX_LOGS = 120;
+const MAX_SHARDS = 160;
 const MAX_FLASHES = 8;
 const MAX_FLAMES = 120;
 const MAX_SMOKE = 120;
@@ -198,6 +200,7 @@ export class InteractionEffectsPool {
   private readonly logSideMesh: THREE.InstancedMesh;
   private readonly logEndAMesh: THREE.InstancedMesh;
   private readonly logEndBMesh: THREE.InstancedMesh;
+  private readonly shardMesh: THREE.InstancedMesh;
   private readonly flameMesh: THREE.InstancedMesh;
   private readonly smokeMesh: THREE.InstancedMesh;
   private readonly chipMesh: THREE.InstancedMesh;
@@ -344,6 +347,18 @@ export class InteractionEffectsPool {
     this.logEndAMesh = this.makeInstanced(logEndAGeo, logEndMat, MAX_LOGS, false, true);
     this.logEndBMesh = this.makeInstanced(logEndBGeo, logEndMat, MAX_LOGS, false, true);
 
+    // 4b. Collectible faceted stone shard pieces (slightly stretched angular rock chunks)
+    const shardGeo = new THREE.DodecahedronGeometry(1, 0);
+    shardGeo.scale(1.18, 0.62, 0.88);
+    const shardMat = new THREE.MeshStandardMaterial({
+      color: '#ffffff',
+      roughness: 0.72,
+      metalness: 0.08,
+      emissive: new THREE.Color('#1d242a'),
+      emissiveIntensity: 0.24,
+    });
+    this.shardMesh = this.makeInstanced(shardGeo, shardMat, MAX_SHARDS, true, true);
+
     // 5. Pooled flame billboards (additive warm flicker)
     const flameGeo = new THREE.PlaneGeometry(1, 1);
     const flameMat = new THREE.MeshBasicMaterial({
@@ -386,6 +401,7 @@ export class InteractionEffectsPool {
       logSideGeo,
       logEndAGeo,
       logEndBGeo,
+      shardGeo,
       flameGeo,
       smokeGeo,
       chipGeo,
@@ -398,6 +414,7 @@ export class InteractionEffectsPool {
       ashMat,
       logSideMat,
       logEndMat,
+      shardMat,
       flameMat,
       smokeMat,
       chipMat,
@@ -574,12 +591,13 @@ export class InteractionEffectsPool {
     }
   }
 
-  /** Sync all static world decals/props (stumps, scorch, ash, log pickups) around player. */
+  /** Sync all static world decals/props (stumps, scorch, ash, log pickups, stone shards) around player. */
   public syncStaticRecords(
     stumps: readonly StumpRecord[],
     scorchMarks: readonly ScorchRecord[],
     ashPatches: readonly AshRecord[],
     logs: readonly LogPickupRecord[],
+    shards: readonly StoneShardRecord[],
     originX: number,
     originZ: number,
     elapsed: number,
@@ -673,6 +691,27 @@ export class InteractionEffectsPool {
       this.logEndAMesh.instanceMatrix.needsUpdate = true;
       this.logEndBMesh.instanceMatrix.needsUpdate = true;
       if (this.logSideMesh.instanceColor) this.logSideMesh.instanceColor.needsUpdate = true;
+    }
+
+    // 5. Stone shard pieces (flying or resting settled pickups with gentle bob once settled)
+    const shardCount = Math.min(MAX_SHARDS, shards.length);
+    for (let i = 0; i < shardCount; i++) {
+      const sh = shards[i];
+      const bob = sh.settled ? Math.sin(elapsed * 3.1 + sh.id * 1.7) * 0.035 : 0;
+      this._pos.set(sh.x - originX, sh.y + bob, sh.z - originZ);
+      this._euler.set(sh.rotX, sh.rotY + (sh.settled ? Math.sin(elapsed * 0.9 + sh.id) * 0.12 : 0), sh.rotZ);
+      this._quat.setFromEuler(this._euler);
+      this._scale.setScalar(sh.scale);
+      this._mat4.compose(this._pos, this._quat, this._scale);
+      this.shardMesh.setMatrixAt(i, this._mat4);
+      this._color.set(sh.colorHex);
+      this.shardMesh.setColorAt(i, this._color);
+    }
+    this.shardMesh.count = shardCount;
+    this.shardMesh.visible = shardCount > 0;
+    if (shardCount > 0) {
+      this.shardMesh.instanceMatrix.needsUpdate = true;
+      if (this.shardMesh.instanceColor) this.shardMesh.instanceColor.needsUpdate = true;
     }
   }
 
@@ -819,6 +858,7 @@ export class InteractionEffectsPool {
       this.logSideMesh,
       this.logEndAMesh,
       this.logEndBMesh,
+      this.shardMesh,
       this.flameMesh,
       this.smokeMesh,
       this.chipMesh,

@@ -5,7 +5,7 @@
 
 export type DamageKind = 'lightning' | 'falling_tree' | 'fire';
 
-export type DamageTargetKind = 'tree' | 'bush' | 'fallen_trunk' | 'player' | 'animal';
+export type DamageTargetKind = 'tree' | 'bush' | 'fallen_trunk' | 'rock' | 'player' | 'animal';
 
 export interface DamageEvent {
   amount: number;

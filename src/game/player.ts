@@ -281,6 +281,7 @@ export class PlayerController {
     shakeY: number,
     colliders?: readonly SolidCollider[],
     colliderCount = 0,
+    getSupportFloorY?: (gx: number, gz: number, feetY: number) => number | null,
   ): void {
     this.lastLookDeltaYaw = 0;
     this.lastLookDeltaPitch = 0;
@@ -475,8 +476,9 @@ export class PlayerController {
       for (let pass = 0; pass < 2; pass++) {
         for (let i = 0; i < colliderCount; i++) {
           const c = colliders[i];
-          // Allow passing above short rocks/stumps if jumping over them
-          if (pFeetY > c.baseY + c.height) continue;
+          // Allow stepping/jumping onto the top of rocks and passing above short stumps
+          const stepClearance = c.kind === 'rock' ? 0.62 : 0.0;
+          if (pFeetY >= c.baseY + c.height - stepClearance) continue;
           const dx = candX - c.x;
           const dz = candZ - c.z;
           const minDist = PLAYER_RADIUS + c.radius;
@@ -523,14 +525,25 @@ export class PlayerController {
     this.waterY = this._finalSlope.waterLevel;
 
     const surfaceWater = this._finalSlope.waterLevel ?? SEA_LEVEL;
-    const standingFloor =
+    let standingFloor =
       this._finalSlope.waterLevel !== null && this._finalSlope.height < surfaceWater - 1.15
         ? surfaceWater - 0.55
         : this._finalSlope.height;
 
+    let onStone = false;
+    if (getSupportFloorY) {
+      const stoneTopY = getSupportFloorY(this.globalX, this.globalZ, feetY);
+      if (stoneTopY !== null && stoneTopY > standingFloor) {
+        standingFloor = stoneTopY;
+        onStone = true;
+      }
+    }
+
     this.inWater =
-      this._finalSlope.waterLevel !== null && this._finalSlope.height < surfaceWater - 0.25;
-    const steepUnderfoot = !this.inWater && this._finalSlope.normalY < MAX_WALK_SLOPE_COS;
+      !onStone &&
+      this._finalSlope.waterLevel !== null &&
+      this._finalSlope.height < surfaceWater - 0.25;
+    const steepUnderfoot = !onStone && !this.inWater && this._finalSlope.normalY < MAX_WALK_SLOPE_COS;
 
     const targetEyeY = standingFloor + EYE_HEIGHT;
 

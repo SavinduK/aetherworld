@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { clamp01, smoothstep } from '../noise';
 import { sampleTerrainFull } from '../terrainMath';
 import { CHUNK_SIZE, SolidCollider } from '../types';
+import { RockInstance, RockRenderer } from '../rocks';
 import { VegetationRenderer } from '../vegetation/renderer';
 import { PlantInstance } from '../vegetation/simulation';
 import { SPECIES_BY_ID, SpeciesId } from '../vegetation/species';
@@ -12,6 +13,7 @@ import {
   FallenTrunkRecord,
   LogPickupRecord,
   ScorchRecord,
+  StoneShardRecord,
   StumpRecord,
   WorldInteractionStore,
 } from './worldState';
@@ -22,10 +24,12 @@ const GRAVITY = 21.0;
 
 const MAX_ACTIVE_FALLING_TREES = 6;
 const MAX_ACTIVE_FIRES = 12;
+const MAX_ACTIVE_FLYING_SHARDS = 32;
 const MAX_SPREAD_PER_CHAIN = 4;
 const MAX_SPREAD_HOPS = 2;
 const FIRE_SPREAD_RADIUS = 5.0;
 const LOG_COLLECT_RADIUS = 1.65;
+const SHARD_COLLECT_RADIUS = 1.65;
 const SYNC_RENDER_RADIUS = 190;
 const MAX_TRUNK_MESHES = 28;
 
@@ -45,9 +49,10 @@ export interface LightningHitResult {
   nx: number;
   ny: number;
   nz: number;
-  targetKind: 'none' | 'terrain' | 'tree' | 'bush' | 'fallen_trunk';
+  targetKind: 'none' | 'terrain' | 'tree' | 'bush' | 'fallen_trunk' | 'rock';
   plantId: number;
   fallenTrunkId: number;
+  rockId: number;
 }
 
 interface ActiveFire {
@@ -83,10 +88,24 @@ interface TrunkMeshSlot {
   variation: number;
 }
 
+interface FlyingShard {
+  record: StoneShardRecord;
+  vx: number;
+  vy: number;
+  vz: number;
+  spinX: number;
+  spinY: number;
+  spinZ: number;
+  bounced: boolean;
+}
+
 export interface InteractionCallbacks {
   onLogCollect: (logId: number, totalCollected: number) => void;
+  onShardCollect: (shardId: number, totalCollected: number) => void;
   onWoodHit: (strength: number) => void;
   onTreeCrash: (strength: number) => void;
+  onStoneHit: (strength: number) => void;
+  onStoneBreak: (strength: number) => void;
 }
 
 function isFlammablePlant(p: PlantInstance): boolean {
@@ -260,6 +279,7 @@ function raySegmentApproxHit(
 export class WorldInteractionSystem {
   private readonly scene: THREE.Scene;
   private readonly vegetation: VegetationRenderer;
+  private rocks: RockRenderer | null = null;
   private readonly effects: InteractionEffectsPool;
   private readonly store = new WorldInteractionStore();
   private readonly callbacks: InteractionCallbacks;
@@ -269,6 +289,7 @@ export class WorldInteractionSystem {
   private readonly extraTargets: RegisteredWorldTarget[] = [];
 
   private readonly plantHealth = new Map<number, number>();
+  private readonly rockHealth = new Map<number, number>();
   private readonly activeFires: ActiveFire[] = [];
   private readonly firePlantIds = new Set<number>();
   private readonly chainSpreadCounts = new Map<number, number>();
@@ -276,19 +297,23 @@ export class WorldInteractionSystem {
 
   private readonly activeFalling: ActiveFallingTree[] = [];
   private readonly fallingByRecordId = new Map<number, ActiveFallingTree>();
+  private readonly flyingShards: FlyingShard[] = [];
   private readonly trunkMeshSlots: TrunkMeshSlot[] = [];
 
   // Reused per-frame buffers (zero GC)
   private readonly _nearbyPlants: PlantInstance[] = [];
+  private readonly _nearbyRocks: RockInstance[] = [];
   private readonly _stumpBuf: StumpRecord[] = [];
   private readonly _scorchBuf: ScorchRecord[] = [];
   private readonly _ashBuf: AshRecord[] = [];
   private readonly _logBuf: LogPickupRecord[] = [];
+  private readonly _shardBuf: StoneShardRecord[] = [];
   private readonly _trunkBuf: FallenTrunkRecord[] = [];
   private readonly _tmpPos = new THREE.Vector3();
   private readonly _fallAxis = new THREE.Vector3();
 
   public totalLogsCollected = 0;
+  public totalShardsCollected = 0;
   public impactShake = 0;
   private rngState = 9001;
 
@@ -322,6 +347,11 @@ export class WorldInteractionSystem {
     }
   }
 
+  public setRockRenderer(rocks: RockRenderer): void {
+    this.rocks = rocks;
+    rocks.setRemovedRockFilter((rockId) => this.store.isRockRemoved(rockId));
+  }
+
   public setPlayerDamageable(target: Damageable): void {
     this.playerDamageable = target;
   }
@@ -343,12 +373,15 @@ export class WorldInteractionSystem {
     this.seedHash = seedHash;
     this.store.clear();
     this.plantHealth.clear();
+    this.rockHealth.clear();
     this.activeFires.length = 0;
     this.firePlantIds.clear();
     this.chainSpreadCounts.clear();
     this.activeFalling.length = 0;
     this.fallingByRecordId.clear();
+    this.flyingShards.length = 0;
     this.totalLogsCollected = 0;
+    this.totalShardsCollected = 0;
     this.impactShake = 0;
     this.effects.clearTransient();
     for (const slot of this.trunkMeshSlots) {
@@ -356,6 +389,7 @@ export class WorldInteractionSystem {
       slot.group.visible = false;
     }
     this.vegetation.markDirty();
+    this.rocks?.markDirty();
   }
 
   private rand(): number {
@@ -545,6 +579,27 @@ export class WorldInteractionSystem {
       }
     }
 
+    // 2b. Check procedural biome-matched stones/boulders within ray range
+    let bestRockId = -1;
+    if (this.rocks) {
+      const rCount = this.rocks.getRocksInRadius(midX, midZ, LIGHTNING_RANGE * 0.65, this._nearbyRocks);
+      for (let i = 0; i < rCount; i++) {
+        const r = this._nearbyRocks[i];
+        const hitR = Math.max(0.32, Math.max(r.scaleX, r.scaleY, r.scaleZ) * 0.96);
+        const rHit = intersectSphere(ox, oy, oz, dx, dy, dz, r.x, r.y + r.scaleY * 0.12, r.z, hitR, bestDist);
+        if (rHit && rHit.t < bestDist) {
+          bestDist = rHit.t;
+          bestKind = 'rock';
+          bestNx = rHit.nx;
+          bestNy = rHit.ny;
+          bestNz = rHit.nz;
+          bestRockId = r.id;
+          bestPlantId = -1;
+          bestTrunkId = -1;
+        }
+      }
+    }
+
     // 3. March terrain surface up to current bestDist (with binary refinement)
     const step = 0.85;
     let prevT = 0.5;
@@ -570,6 +625,7 @@ export class WorldInteractionSystem {
         bestNz = 0;
         bestPlantId = -1;
         bestTrunkId = -1;
+        bestRockId = -1;
         break;
       }
       prevT = t;
@@ -586,6 +642,7 @@ export class WorldInteractionSystem {
     out.targetKind = bestKind;
     out.plantId = bestPlantId;
     out.fallenTrunkId = bestTrunkId;
+    out.rockId = bestRockId;
     return out;
   }
 
@@ -598,6 +655,30 @@ export class WorldInteractionSystem {
     if (hit.targetKind === 'terrain') {
       this.effects.spawnHitFlash(hit.hitX, hit.hitY + 0.08, hit.hitZ, 0.42, '#c8f3ff', 0.14);
       this.effects.spawnWoodBurst(hit.hitX, hit.hitY + 0.1, hit.hitZ, 3, '#7d6e58', 2.8);
+      return;
+    }
+
+    if (hit.targetKind === 'rock' && hit.rockId > 0 && this.rocks) {
+      const rock = this.rocks.getRockById(hit.rockId);
+      if (rock && !this.store.isRockRemoved(rock.id)) {
+        const dmgTarget = this.makeRockDamageable(rock);
+        let dirX = hit.nx;
+        let dirZ = hit.nz;
+        if (Math.hypot(dirX, dirZ) < 0.1) {
+          dirX = hit.hitX - playerGX;
+          dirZ = hit.hitZ - playerGZ;
+        }
+        dmgTarget.takeDamage({
+          amount: LIGHTNING_DAMAGE_PER_PULSE,
+          kind: 'lightning',
+          hitX: hit.hitX,
+          hitY: hit.hitY,
+          hitZ: hit.hitZ,
+          dirX,
+          dirY: Math.max(0.25, hit.ny),
+          dirZ,
+        });
+      }
       return;
     }
 
@@ -770,6 +851,136 @@ export class WorldInteractionSystem {
     };
   }
 
+  private getOrInitRockHealth(r: RockInstance): number {
+    let hp = this.rockHealth.get(r.id);
+    if (hp === undefined) {
+      hp = r.sizeTier === 'small' ? 38 : r.sizeTier === 'medium' ? 78 : 132;
+      this.rockHealth.set(r.id, hp);
+    }
+    return hp;
+  }
+
+  private makeRockDamageable(r: RockInstance): Damageable {
+    const maxHp = r.sizeTier === 'small' ? 38 : r.sizeTier === 'medium' ? 78 : 132;
+    const self = this;
+    return {
+      id: r.id,
+      kind: 'rock',
+      maxHealth: maxHp,
+      get health() {
+        return self.getOrInitRockHealth(r);
+      },
+      set health(v: number) {
+        self.rockHealth.set(r.id, Math.max(0, v));
+      },
+      get destroyed() {
+        return self.store.isRockRemoved(r.id);
+      },
+      takeDamage(event: DamageEvent): number {
+        if (self.store.isRockRemoved(r.id)) return 0;
+        const cur = self.getOrInitRockHealth(r);
+        const dealt = Math.min(cur, Math.max(0, event.amount));
+        const next = cur - dealt;
+        self.rockHealth.set(r.id, next);
+
+        self.effects.spawnHitFlash(event.hitX, event.hitY, event.hitZ, 0.58, '#e8f6ff', 0.14);
+        self.effects.spawnWoodBurst(event.hitX, event.hitY, event.hitZ, 6, r.colorHex, 5.2);
+        self.callbacks.onStoneHit(r.sizeTier === 'large' ? 0.9 : 0.7);
+
+        // Throw off 1-2 physical tumbling stone shard pieces toward outside of hit
+        const chipCount = r.sizeTier === 'large' ? 2 : 1;
+        for (let i = 0; i < chipCount; i++) {
+          self.spawnFlyingStoneShard(event.hitX, event.hitY + 0.12, event.hitZ, event.dirX, event.dirZ, r.colorHex, 0.17 + self.rand() * 0.08);
+        }
+
+        if (next <= 0) {
+          self.store.markRockRemoved(r.id, r.x, r.z);
+          self.rockHealth.delete(r.id);
+          self.rocks?.markDirty();
+          self.callbacks.onStoneBreak(r.sizeTier === 'large' ? 1.0 : 0.75);
+          self.effects.spawnSmoke(r.x, r.y + r.scaleY * 0.35, r.z, r.radius * 0.6, 0.78);
+          const bonusShards = r.sizeTier === 'large' ? 4 : r.sizeTier === 'medium' ? 3 : 2;
+          for (let i = 0; i < bonusShards; i++) {
+            const ang = (i / bonusShards) * Math.PI * 2 + self.rand() * 0.8;
+            self.spawnFlyingStoneShard(
+              r.x + Math.cos(ang) * r.radius * 0.3,
+              r.y + Math.max(0.35, r.scaleY * 0.55),
+              r.z + Math.sin(ang) * r.radius * 0.3,
+              Math.cos(ang),
+              Math.sin(ang),
+              r.colorHex,
+              0.18 + self.rand() * 0.09,
+            );
+          }
+        }
+        return dealt;
+      },
+    };
+  }
+
+  private spawnFlyingStoneShard(
+    gx: number,
+    gy: number,
+    gz: number,
+    dirX: number,
+    dirZ: number,
+    colorHex: string,
+    scale: number,
+  ): void {
+    // Keep flying physics count capped for smooth phone framerates
+    if (this.flyingShards.length >= MAX_ACTIVE_FLYING_SHARDS) {
+      const oldest = this.flyingShards.shift()!;
+      const groundY = sampleTerrainFull(oldest.record.x, oldest.record.z, this.seedHash).height;
+      oldest.record.y = groundY + oldest.record.scale * 0.62;
+      oldest.record.settled = true;
+    }
+
+    let nx = dirX;
+    let nz = dirZ;
+    const nl = Math.hypot(nx, nz);
+    if (nl < 1e-3) {
+      const a = this.rand() * Math.PI * 2;
+      nx = Math.cos(a);
+      nz = Math.sin(a);
+    } else {
+      nx /= nl;
+      nz /= nl;
+    }
+    // Slight angular scatter so pieces fly out convincingly
+    const spread = (this.rand() - 0.5) * 1.15;
+    const cosS = Math.cos(spread);
+    const sinS = Math.sin(spread);
+    const vxDir = nx * cosS - nz * sinS;
+    const vzDir = nx * sinS + nz * cosS;
+    const horizSpeed = 2.6 + this.rand() * 3.4;
+
+    const record: StoneShardRecord = {
+      id: this.store.allocateId(),
+      x: gx,
+      y: gy,
+      z: gz,
+      rotX: this.rand() * Math.PI * 2,
+      rotY: this.rand() * Math.PI * 2,
+      rotZ: this.rand() * Math.PI * 2,
+      scale,
+      colorHex,
+      settled: false,
+      collected: false,
+    };
+    this.store.addShard(record);
+
+    this.flyingShards.push({
+      record,
+      vx: vxDir * horizSpeed,
+      vy: 3.6 + this.rand() * 2.8,
+      vz: vzDir * horizSpeed,
+      spinX: (this.rand() - 0.5) * 12,
+      spinY: (this.rand() - 0.5) * 12,
+      spinZ: (this.rand() - 0.5) * 10,
+      bounced: false,
+    });
+  }
+
   private igniteBush(p: PlantInstance, chainId: number, hops: number): boolean {
     if (this.store.isPlantRemoved(p.id) || this.firePlantIds.has(p.id)) return false;
     if (this.activeFires.length >= MAX_ACTIVE_FIRES) return false;
@@ -863,7 +1074,8 @@ export class WorldInteractionSystem {
     const length = Math.max(3.4, sp.visuals.matureHeight * p.scale);
     const restAngle = this.computeRestingAngle(p.x, p.y, p.z, fx, fz, length, trunkRadius);
 
-    // Remove standing tree from instanced vegetation mesh & persist removal in chunk
+    // Remove standing tree from instanced vegetation mesh & clear its lingering scorch marks
+    this.store.removeScorchForPlant(p.id, p.x, p.z);
     this.store.markPlantRemoved(p.id, p.x, p.z);
     this.plantHealth.delete(p.id);
     this.vegetation.markDirty();
@@ -1196,6 +1408,72 @@ export class WorldInteractionSystem {
     }
   }
 
+  private updateFlyingShards(dt: number): void {
+    for (let i = this.flyingShards.length - 1; i >= 0; i--) {
+      const f = this.flyingShards[i];
+      const rec = f.record;
+      f.vy -= GRAVITY * 0.72 * dt;
+      rec.x += f.vx * dt;
+      rec.y += f.vy * dt;
+      rec.z += f.vz * dt;
+      rec.rotX += f.spinX * dt;
+      rec.rotY += f.spinY * dt;
+      rec.rotZ += f.spinZ * dt;
+
+      const groundY = sampleTerrainFull(rec.x, rec.z, this.seedHash).height;
+      const restY = groundY + rec.scale * 0.62;
+      if (rec.y <= restY) {
+        rec.y = restY;
+        if (!f.bounced && Math.abs(f.vy) > 1.8) {
+          f.bounced = true;
+          f.vy = Math.abs(f.vy) * 0.34;
+          f.vx *= 0.48;
+          f.vz *= 0.48;
+          f.spinX *= 0.45;
+          f.spinY *= 0.45;
+          f.spinZ *= 0.45;
+        } else {
+          rec.settled = true;
+          rec.rotX = 0;
+          rec.rotZ = 0;
+          this.flyingShards.splice(i, 1);
+        }
+      }
+    }
+  }
+
+  private collectNearbyShards(playerGX: number, playerGY: number, playerGZ: number): void {
+    const minCx = Math.floor((playerGX - 4) / CHUNK_SIZE);
+    const maxCx = Math.floor((playerGX + 4) / CHUNK_SIZE);
+    const minCz = Math.floor((playerGZ - 4) / CHUNK_SIZE);
+    const maxCz = Math.floor((playerGZ + 4) / CHUNK_SIZE);
+    const rSq = SHARD_COLLECT_RADIUS * SHARD_COLLECT_RADIUS;
+
+    for (let cz = minCz; cz <= maxCz; cz++) {
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        const st = this.store.getChunk(cx, cz);
+        if (!st || st.shards.length === 0) continue;
+        for (let i = 0; i < st.shards.length; i++) {
+          const sh = st.shards[i];
+          if (sh.collected || !sh.settled) continue;
+          const dx = sh.x - playerGX;
+          const dz = sh.z - playerGZ;
+          if (dx * dx + dz * dz > rSq) continue;
+          if (Math.abs(sh.y - (playerGY - 1.1)) > 2.2) continue;
+
+          sh.collected = true;
+          this.totalShardsCollected++;
+          this.callbacks.onShardCollect(sh.id, this.totalShardsCollected);
+          window.dispatchEvent(
+            new CustomEvent('aetherworld:shard-collected', {
+              detail: { shardId: sh.id, total: this.totalShardsCollected },
+            }),
+          );
+        }
+      }
+    }
+  }
+
   private syncTrunkMeshes(originX: number, originZ: number): void {
     // Re-bind pool slots to visible fallen/falling trunks
     const needed = Math.min(MAX_TRUNK_MESHES, this._trunkBuf.length);
@@ -1264,8 +1542,10 @@ export class WorldInteractionSystem {
   ): void {
     this.updateFires(dt);
     this.updateFallingTrees(dt, playerGX, playerGY, playerGZ);
+    this.updateFlyingShards(dt);
     if (isPlaying) {
       this.collectNearbyLogs(playerGX, playerGY, playerGZ);
+      this.collectNearbyShards(playerGX, playerGY, playerGZ);
     }
 
     // Gather visible chunk records near player into reused buffers
@@ -1273,6 +1553,7 @@ export class WorldInteractionSystem {
     this._scorchBuf.length = 0;
     this._ashBuf.length = 0;
     this._logBuf.length = 0;
+    this._shardBuf.length = 0;
     this._trunkBuf.length = 0;
 
     const rSq = SYNC_RENDER_RADIUS * SYNC_RENDER_RADIUS;
@@ -1301,6 +1582,10 @@ export class WorldInteractionSystem {
           const l = st.logs[i];
           if (!l.collected && (l.x - playerGX) ** 2 + (l.z - playerGZ) ** 2 <= rSq) this._logBuf.push(l);
         }
+        for (let i = 0; i < st.shards.length; i++) {
+          const sh = st.shards[i];
+          if (!sh.collected && (sh.x - playerGX) ** 2 + (sh.z - playerGZ) ** 2 <= rSq) this._shardBuf.push(sh);
+        }
         for (let i = 0; i < st.fallenTrunks.length; i++) {
           const tr = st.fallenTrunks[i];
           if (!tr.broken && (tr.baseX - playerGX) ** 2 + (tr.baseZ - playerGZ) ** 2 <= rSq) {
@@ -1315,6 +1600,7 @@ export class WorldInteractionSystem {
       this._scorchBuf,
       this._ashBuf,
       this._logBuf,
+      this._shardBuf,
       originX,
       originZ,
       elapsed,

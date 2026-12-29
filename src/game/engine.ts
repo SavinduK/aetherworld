@@ -16,6 +16,7 @@ import {
   SolidCollider,
 } from './types';
 import { createHorizonOceanMesh, createWaterMaterials, WaterMaterialSet } from './water';
+import { RockRenderer } from './rocks';
 import { VegetationRenderer } from './vegetation/renderer';
 import { WizardHands } from './wizardHands';
 import { Damageable, DamageEvent } from './interaction/damageable';
@@ -50,6 +51,7 @@ export class TerrainEngine {
   private readonly horizonOcean: THREE.Mesh;
   private readonly chunkManager: ChunkManager;
   private readonly vegetation: VegetationRenderer;
+  private readonly rocks: RockRenderer;
   private readonly interaction: WorldInteractionSystem;
   private readonly player: PlayerController;
   private readonly wizardHands: WizardHands;
@@ -106,6 +108,7 @@ export class TerrainEngine {
     targetKind: 'none',
     plantId: -1,
     fallenTrunkId: -1,
+    rockId: -1,
   };
 
   private readonly resizeObserver: ResizeObserver;
@@ -146,6 +149,13 @@ export class TerrainEngine {
       this.rig.renderer.capabilities.getMaxAnisotropy(),
     );
 
+    this.rocks = new RockRenderer(
+      this.rig.scene,
+      this.seedHash,
+      this.loadRadius,
+      this.rig.isMobile,
+    );
+
     this.audio = new TerrainAudio();
     this.interaction = new WorldInteractionSystem(
       this.rig.scene,
@@ -159,10 +169,20 @@ export class TerrainEngine {
           this.audio.playLogPickup();
           this.emitHud();
         },
+        onShardCollect: () => {
+          this.logToastSeq++;
+          this.logToastText = '+1 stone shard';
+          this.logToastTimer = 1.5;
+          this.audio.playLogPickup();
+          this.emitHud();
+        },
         onWoodHit: (strength) => this.audio.playWoodHit(strength),
         onTreeCrash: (strength) => this.audio.playTreeCrash(strength),
+        onStoneHit: (strength) => this.audio.playStoneHit(strength),
+        onStoneBreak: (strength) => this.audio.playStoneBreak(strength),
       },
     );
+    this.interaction.setRockRenderer(this.rocks);
 
     const selfEngine = this;
     const playerDamageable: Damageable = {
@@ -350,6 +370,7 @@ export class TerrainEngine {
 
     this.chunkManager.resetSeed(this.seedHash, originX, originZ);
     this.vegetation.resetSeed(this.seedHash);
+    this.rocks.resetSeed(this.seedHash);
     this.interaction.resetSeed(this.seedHash);
     this.player.teleport(spawn.x, spawn.z, this.seedHash, -0.35, -0.06);
     this.chunkManager.update(this.player.globalX, this.player.globalZ);
@@ -543,6 +564,13 @@ export class TerrainEngine {
         this._colliderPool,
         colliderCount,
       );
+      colliderCount = this.rocks.appendColliders(
+        this.player.globalX,
+        this.player.globalZ,
+        6.0,
+        this._colliderPool,
+        colliderCount,
+      );
 
       this.player.update(
         dt,
@@ -554,6 +582,7 @@ export class TerrainEngine {
         shakeY,
         this._colliderPool,
         colliderCount,
+        (gx, gz, feetY) => this.rocks.getTopSurfaceY(gx, gz, feetY),
       );
       this.checkFloatingOrigin();
       this.chunkManager.update(this.player.globalX, this.player.globalZ);
@@ -637,6 +666,14 @@ export class TerrainEngine {
       this.chunkManager.originZ,
     );
 
+    this.rocks.update(
+      this.rig.camera,
+      this.mode === 'title' ? this.spawnX : this.player.globalX,
+      this.mode === 'title' ? this.spawnZ : this.player.globalZ,
+      this.chunkManager.originX,
+      this.chunkManager.originZ,
+    );
+
     this.interaction.update(
       dt,
       this.elapsed,
@@ -706,6 +743,7 @@ export class TerrainEngine {
     this.lightning.dispose();
     this.wizardHands.dispose();
     this.interaction.dispose();
+    this.rocks.dispose();
     this.vegetation.dispose();
     this.chunkManager.dispose();
     this.horizonOcean.geometry.dispose();
