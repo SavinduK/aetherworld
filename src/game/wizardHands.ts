@@ -37,6 +37,12 @@ export class WizardHands {
   private bobY = 0;
   private lookLagX = 0;
   private lookLagY = 0;
+  private swingTimer = 0;
+  private heldVisualKind: 'none' | 'log' | 'flint_knife' | 'flint_axe' = 'none';
+  private heldLogGroup!: THREE.Group;
+  private heldKnifeGroup!: THREE.Group;
+  private heldAxeGroup!: THREE.Group;
+  private readonly extraMats: THREE.Material[] = [];
 
   private readonly _worldPos = new THREE.Vector3();
 
@@ -66,6 +72,82 @@ export class WizardHands {
 
     this.root.add(this.leftHand.root);
     this.root.add(this.rightHand.root);
+    this.buildMainHandProps();
+  }
+
+  private buildMainHandProps(): void {
+    const barkMat = new THREE.MeshStandardMaterial({ color: '#7d5636', roughness: 0.92, flatShading: true });
+    const woodEndMat = new THREE.MeshStandardMaterial({ color: '#c49d70', roughness: 0.88, flatShading: true });
+    const handleMat = new THREE.MeshStandardMaterial({ color: '#8f653c', roughness: 0.84, flatShading: true });
+    const lashMat = new THREE.MeshStandardMaterial({ color: '#4d3624', roughness: 0.9, flatShading: true });
+    const flintMat = new THREE.MeshStandardMaterial({ color: '#6b7480', roughness: 0.42, metalness: 0.15, flatShading: true });
+    this.extraMats.push(barkMat, woodEndMat, handleMat, lashMat, flintMat);
+
+    // 1. Carried Wood Log (heavy, chunky silhouette across lower-right main hand)
+    const logGroup = new THREE.Group();
+    const logCylGeo = this.trackGeo(new THREE.CylinderGeometry(0.052, 0.058, 0.34, 8));
+    const logCapGeo = this.trackGeo(new THREE.CylinderGeometry(0.044, 0.044, 0.008, 8));
+    const logBody = new THREE.Mesh(logCylGeo, barkMat);
+    logGroup.add(logBody);
+    const capTop = new THREE.Mesh(logCapGeo, woodEndMat);
+    capTop.position.y = 0.17;
+    logGroup.add(capTop);
+    const capBot = new THREE.Mesh(logCapGeo, woodEndMat);
+    capBot.position.y = -0.17;
+    logGroup.add(capBot);
+    logGroup.position.set(-0.02, 0.04, -0.02);
+    logGroup.rotation.set(0.35, 0.25, 1.05);
+    logGroup.visible = false;
+    this.rightEquipSocket.add(logGroup);
+    this.heldLogGroup = logGroup;
+
+    // 2. Flint Knife
+    const knifeGroup = new THREE.Group();
+    const kHandleGeo = this.trackGeo(new THREE.CylinderGeometry(0.011, 0.013, 0.11, 6));
+    const kBladeGeo = this.trackGeo(new THREE.ConeGeometry(0.019, 0.14, 4));
+    kBladeGeo.scale(0.45, 1.0, 1.25);
+    const kHandle = new THREE.Mesh(kHandleGeo, handleMat);
+    knifeGroup.add(kHandle);
+    const kBlade = new THREE.Mesh(kBladeGeo, flintMat);
+    kBlade.position.set(0, 0.125, -0.002);
+    knifeGroup.add(kBlade);
+    knifeGroup.position.set(-0.005, 0.02, -0.02);
+    knifeGroup.rotation.set(0.95, 0.15, -0.15);
+    knifeGroup.visible = false;
+    this.rightEquipSocket.add(knifeGroup);
+    this.heldKnifeGroup = knifeGroup;
+
+    // 3. Flint Axe
+    const axeGroup = new THREE.Group();
+    const aHaftGeo = this.trackGeo(new THREE.CylinderGeometry(0.012, 0.015, 0.28, 6));
+    const aLashGeo = this.trackGeo(new THREE.BoxGeometry(0.036, 0.036, 0.036));
+    const aHeadGeo = this.trackGeo(new THREE.BoxGeometry(0.028, 0.072, 0.115));
+    const aHaft = new THREE.Mesh(aHaftGeo, handleMat);
+    aHaft.position.y = 0.06;
+    axeGroup.add(aHaft);
+    const aLash = new THREE.Mesh(aLashGeo, lashMat);
+    aLash.position.y = 0.175;
+    axeGroup.add(aLash);
+    const aHead = new THREE.Mesh(aHeadGeo, flintMat);
+    aHead.position.set(0, 0.175, -0.048);
+    aHead.rotation.x = 0.12;
+    axeGroup.add(aHead);
+    axeGroup.position.set(-0.005, 0.02, -0.02);
+    axeGroup.rotation.set(0.92, 0.2, -0.18);
+    axeGroup.visible = false;
+    this.rightEquipSocket.add(axeGroup);
+    this.heldAxeGroup = axeGroup;
+  }
+
+  public setMainHandItem(kind: 'none' | 'log' | 'flint_knife' | 'flint_axe'): void {
+    this.heldVisualKind = kind;
+    this.heldLogGroup.visible = kind === 'log';
+    this.heldKnifeGroup.visible = kind === 'flint_knife';
+    this.heldAxeGroup.visible = kind === 'flint_axe';
+  }
+
+  public triggerToolSwing(): void {
+    this.swingTimer = 0.24;
   }
 
   private trackGeo<T extends THREE.BufferGeometry>(geo: T): T {
@@ -236,8 +318,23 @@ export class WizardHands {
     const ltX = Math.sin(elapsed * 64) * lTremor;
     const ltY = Math.cos(elapsed * 73) * lTremor;
 
+    if (this.swingTimer > 0) {
+      this.swingTimer = Math.max(0, this.swingTimer - dt);
+    }
     this.applyHandPose(this.leftHand, -1, halfW, halfH, handDepth, this.leftSpellBlend, elapsed, -ltX, ltY, offHandSpell === 'shield');
     this.applyHandPose(this.rightHand, 1, halfW, halfH, handDepth, this.rightCastBlend, elapsed, tremX, tremY, false);
+
+    // Punchy downward chop/slash when swinging flint knife or axe
+    if (this.swingTimer > 0 && (this.heldVisualKind === 'flint_knife' || this.heldVisualKind === 'flint_axe')) {
+      const t = 1 - this.swingTimer / 0.24;
+      const swing = Math.sin(t * Math.PI);
+      this.rightHand.root.rotation.x -= swing * 0.92;
+      this.rightHand.root.rotation.z -= swing * 0.45;
+      this.rightHand.root.position.y -= swing * 0.04;
+    } else if (this.heldVisualKind === 'log') {
+      this.rightHand.root.position.y += 0.03;
+      this.rightHand.root.position.x -= 0.05;
+    }
   }
 
   private applyHandPose(
@@ -306,5 +403,6 @@ export class WizardHands {
     this.skinShadeMat.dispose();
     this.leftHand.sigilMat.dispose();
     this.rightHand.sigilMat.dispose();
+    for (const m of this.extraMats) m.dispose();
   }
 }

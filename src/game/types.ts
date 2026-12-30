@@ -11,7 +11,7 @@ export type LodLevel = 0 | 1 | 2 | 3 | 4;
 
 export type BiomeId = 'forest' | 'desert' | 'mountain' | 'snow';
 export type DebugMapMode = 'biome' | 'temperature' | 'moisture';
-export type GameMode = 'title' | 'playing' | 'paused' | 'skilltree';
+export type GameMode = 'title' | 'playing' | 'paused' | 'skilltree' | 'inventory' | 'crafting';
 
 export interface BiomeWeights {
   forest: number;
@@ -126,6 +126,13 @@ export interface GameHudState {
   clockText: string;
   timePhase: 'dawn' | 'day' | 'dusk' | 'night';
   isNight: boolean;
+  hunger: number;
+  maxHunger: number;
+  heldLog: boolean;
+  heldToolName: string | null;
+  heldToolDurPct: number | null;
+  bagUsedSlots: number;
+  bagTotalSlots: number;
 }
 
 export interface SolidCollider {

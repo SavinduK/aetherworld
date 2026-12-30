@@ -1,9 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { CraftingModal } from './components/CraftingModal';
 import { HudOverlay } from './components/HudOverlay';
+import { InventoryModal } from './components/InventoryModal';
 import { PauseModal } from './components/PauseModal';
 import { SkillTreeModal } from './components/SkillTreeModal';
 import { TitleOverlay } from './components/TitleOverlay';
 import { TouchControls } from './components/TouchControls';
+import {
+  CraftingRecipe,
+  INVENTORY_SLOT_COUNT,
+  InventorySnapshot,
+  MAX_HUNGER,
+} from './game/crafting/inventory';
 import { TerrainEngine } from './game/engine';
 import { OffHandSpell, SkillNodeId, SkillTreeSnapshot } from './game/skills/skillTree';
 import { GameHudState, GameMode } from './game/types';
@@ -31,6 +39,23 @@ const INITIAL_HUD: GameHudState = {
   clockText: '14:30',
   timePhase: 'day',
   isNight: false,
+  hunger: MAX_HUNGER,
+  maxHunger: MAX_HUNGER,
+  heldLog: false,
+  heldToolName: null,
+  heldToolDurPct: null,
+  bagUsedSlots: 0,
+  bagTotalSlots: INVENTORY_SLOT_COUNT,
+};
+
+const INITIAL_INVENTORY: InventorySnapshot = {
+  slots: new Array(INVENTORY_SLOT_COUNT).fill(null),
+  holdingLog: false,
+  equippedSlot: null,
+  mainHand: { kind: 'none' },
+  hunger: MAX_HUNGER,
+  maxHunger: MAX_HUNGER,
+  counts: { stick: 0, stone_shard: 0, freeSlots: INVENTORY_SLOT_COUNT },
 };
 
 const INITIAL_SKILLS: SkillTreeSnapshot = {
@@ -50,6 +75,7 @@ export default function App() {
   const [mode, setMode] = useState<GameMode>('title');
   const [hud, setHud] = useState<GameHudState>(INITIAL_HUD);
   const [skills, setSkills] = useState<SkillTreeSnapshot>(INITIAL_SKILLS);
+  const [inventory, setInventory] = useState<InventorySnapshot>(INITIAL_INVENTORY);
   const [shieldJustUnlocked, setShieldJustUnlocked] = useState(false);
   const [muted, setMuted] = useState(false);
   const [contextLost, setContextLost] = useState(false);
@@ -69,6 +95,7 @@ export default function App() {
           setShieldJustUnlocked(true);
         }
       },
+      onInventoryUpdate: (snap) => setInventory(snap),
     });
     engineRef.current = engine;
 
@@ -91,9 +118,27 @@ export default function App() {
         return;
       }
 
-      if (e.code === 'Escape' && mode === 'skilltree') {
+      if (e.code === 'Escape' && (mode === 'skilltree' || mode === 'inventory' || mode === 'crafting')) {
         setShieldJustUnlocked(false);
         engineRef.current?.resumeExploration();
+        return;
+      }
+
+      if ((e.code === 'KeyI' || e.code === 'Tab') && !e.repeat) {
+        if (mode === 'playing') {
+          e.preventDefault();
+          engineRef.current?.setMode('inventory');
+          return;
+        }
+        if (mode === 'inventory') {
+          e.preventDefault();
+          engineRef.current?.resumeExploration();
+          return;
+        }
+      }
+
+      if (e.code === 'KeyG' && !e.repeat && mode === 'playing') {
+        engineRef.current?.dropHeldItem();
         return;
       }
 
@@ -165,6 +210,30 @@ export default function App() {
     engineRef.current?.resumeExploration();
   }, []);
 
+  const handleOpenInventory = useCallback(() => {
+    engineRef.current?.setMode('inventory');
+  }, []);
+
+  const handleEatSlot = useCallback((idx: number) => {
+    engineRef.current?.eatInventorySlot(idx);
+  }, []);
+
+  const handleEquipSlot = useCallback((idx: number) => {
+    engineRef.current?.toggleEquipInventorySlot(idx);
+  }, []);
+
+  const handleDropSlotOne = useCallback((idx: number) => {
+    engineRef.current?.dropInventorySlotOne(idx);
+  }, []);
+
+  const handleDropLog = useCallback(() => {
+    engineRef.current?.dropHeldItem();
+  }, []);
+
+  const handleCraft = useCallback((recipeId: CraftingRecipe['id']) => {
+    engineRef.current?.craftRecipe(recipeId);
+  }, []);
+
   return (
     <div className="relative h-full w-full overflow-hidden bg-[#cde3f2]">
       {/* Isolated full-viewport WebGL canvas mount */}
@@ -192,6 +261,7 @@ export default function App() {
             muted={muted}
             onToggleMute={handleToggleMute}
             onPause={handlePause}
+            onOpenInventory={handleOpenInventory}
             onInteract={handleInteract}
           />
           <TouchControls
@@ -220,6 +290,25 @@ export default function App() {
           onUnlock={handleUnlockSkill}
           onSetOffHand={handleSetOffHand}
           onClose={handleCloseSkillTree}
+        />
+      )}
+
+      {mode === 'inventory' && (
+        <InventoryModal
+          snapshot={inventory}
+          onEatSlot={handleEatSlot}
+          onEquipSlot={handleEquipSlot}
+          onDropSlotOne={handleDropSlotOne}
+          onDropLog={handleDropLog}
+          onClose={handleResume}
+        />
+      )}
+
+      {mode === 'crafting' && (
+        <CraftingModal
+          snapshot={inventory}
+          onCraft={handleCraft}
+          onClose={handleResume}
         />
       )}
     </div>

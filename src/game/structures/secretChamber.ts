@@ -28,7 +28,7 @@ import {
   StoneTextureSet,
 } from './runeTextures';
 
-export type ChamberInteractKind = 'enter' | 'exit' | 'bed' | 'crystal' | 'chest';
+export type ChamberInteractKind = 'enter' | 'exit' | 'bed' | 'crystal' | 'chest' | 'crafting';
 
 export interface ChamberInteractTarget {
   ruinId: number;
@@ -86,6 +86,10 @@ const BED_ROT_Y = Math.PI * 0.34;
 const CHEST_LX = 5.25;
 const CHEST_LZ = CHAMBER_CENTER_LZ + 1.05;
 const CHEST_ROT_Y = -Math.PI * 0.34;
+// Crafting station sits right next to the chest along the right chamber arc
+const CRAFT_LX = 4.65;
+const CRAFT_LZ = CHAMBER_CENTER_LZ - 1.55;
+const CRAFT_ROT_Y = -Math.PI * 0.68;
 const CRYSTAL_CAIRN_RADIUS = 1.98;
 
 const FLOOR_TILE_HEIGHT = 0.09;
@@ -1623,6 +1627,96 @@ export class SecretChamberSystem {
     this.buildAmphora(chestGroup, 1.42, 0, 0.48, 1.05, -0.65);
     this.buildAmphora(chamberGroup, 1.85, 0, -6.95, 0.92, 0.92);
 
+    // -------------------------------------------------------------------------
+    // 10. Crafting Station (Right beside the Chest)
+    // -------------------------------------------------------------------------
+    const craftGroup = new THREE.Group();
+    craftGroup.position.set(CRAFT_LX, 0, CRAFT_LZ - CHAMBER_CENTER_LZ);
+    craftGroup.rotation.y = CRAFT_ROT_Y;
+    chamberGroup.add(craftGroup);
+
+    const benchPlinthGeo = createBevelledBlockGeo(1.98, 0.16, 1.18, 0.035);
+    const benchTopGeo = createBevelledBlockGeo(1.74, 0.14, 0.96, 0.025);
+    const benchLegGeo = new THREE.BoxGeometry(0.14, 0.80, 0.14);
+    const benchRailXGeo = new THREE.BoxGeometry(1.44, 0.09, 0.09);
+    const benchRailZGeo = new THREE.BoxGeometry(0.09, 0.09, 0.68);
+    const benchIronGeo = new THREE.BoxGeometry(0.12, 0.16, 0.12);
+    const anvilBaseGeo = createBevelledBlockGeo(0.46, 0.16, 0.32, 0.02);
+    const stickPropGeo = new THREE.CylinderGeometry(0.022, 0.026, 0.56, 6);
+    const flintPropGeo = new THREE.OctahedronGeometry(0.11, 0);
+    const runeOrbGeo = new THREE.OctahedronGeometry(0.08, 0);
+    localGeos.push(
+      benchPlinthGeo,
+      benchTopGeo,
+      benchLegGeo,
+      benchRailXGeo,
+      benchRailZGeo,
+      benchIronGeo,
+      anvilBaseGeo,
+      stickPropGeo,
+      flintPropGeo,
+      runeOrbGeo,
+    );
+
+    const benchPlinth = new THREE.Mesh(benchPlinthGeo, this.blockStoneMat);
+    benchPlinth.position.y = 0.08;
+    craftGroup.add(benchPlinth);
+    this.addContactShadow(craftGroup, 0, 0, 2.55, 1.75, 0.012);
+
+    const legCoords: Array<[number, number]> = [
+      [-0.70, -0.34],
+      [0.70, -0.34],
+      [-0.70, 0.34],
+      [0.70, 0.34],
+    ];
+    for (const [lx, lz] of legCoords) {
+      const leg = new THREE.Mesh(benchLegGeo, this.woodMat);
+      leg.position.set(lx, 0.56, lz);
+      craftGroup.add(leg);
+      const brace = new THREE.Mesh(benchIronGeo, this.ironMat);
+      brace.position.set(lx, 0.94, lz);
+      craftGroup.add(brace);
+    }
+    for (const rz of [-0.34, 0.34]) {
+      const railX = new THREE.Mesh(benchRailXGeo, this.woodMat);
+      railX.position.set(0, 0.34, rz);
+      craftGroup.add(railX);
+    }
+    for (const rx of [-0.70, 0.70]) {
+      const railZ = new THREE.Mesh(benchRailZGeo, this.woodMat);
+      railZ.position.set(rx, 0.34, 0);
+      craftGroup.add(railZ);
+    }
+
+    const benchTop = new THREE.Mesh(benchTopGeo, this.woodMat);
+    benchTop.position.y = 1.00;
+    craftGroup.add(benchTop);
+
+    // Workbench crafting props: small stone anvil slab, crossed sticks, flint shard, glowing rune badge
+    const anvil = new THREE.Mesh(anvilBaseGeo, this.rockStoneMat);
+    anvil.position.set(-0.42, 1.15, -0.04);
+    craftGroup.add(anvil);
+
+    const stickA = new THREE.Mesh(stickPropGeo, this.woodMat);
+    stickA.rotation.set(Math.PI / 2, 0.35, 0);
+    stickA.position.set(0.28, 1.095, 0.12);
+    craftGroup.add(stickA);
+
+    const stickB = new THREE.Mesh(stickPropGeo, this.woodMat);
+    stickB.rotation.set(Math.PI / 2, -0.45, 0);
+    stickB.position.set(0.32, 1.105, -0.06);
+    craftGroup.add(stickB);
+
+    const flintProp = new THREE.Mesh(flintPropGeo, this.ironMat);
+    flintProp.scale.set(0.8, 0.5, 1.2);
+    flintProp.position.set(-0.40, 1.27, -0.02);
+    flintProp.rotation.set(0.2, 0.7, 0.15);
+    craftGroup.add(flintProp);
+
+    const craftOrb = new THREE.Mesh(runeOrbGeo, claspMat);
+    craftOrb.position.set(0.68, 1.16, 0.32);
+    craftGroup.add(craftOrb);
+
     this.scene.add(group);
     return {
       ruin,
@@ -1667,6 +1761,7 @@ export class SecretChamberSystem {
         [0, CHAMBER_CENTER_LZ, CRYSTAL_CAIRN_RADIUS],
         [BED_LX, BED_LZ, 1.38],
         [CHEST_LX, CHEST_LZ, 1.05],
+        [CRAFT_LX, CRAFT_LZ, 0.98],
       ];
       for (const [lx, lz, rad] of items) {
         const [wdx, wdz] = ruinLocalToWorldDelta(lx, lz, ch.ruin.rotationY);
@@ -1775,6 +1870,7 @@ export class SecretChamberSystem {
       const candidates: Array<{ kind: ChamberInteractKind; lx: number; lz: number; label: string; reach: number }> = [
         { kind: 'bed', lx: BED_LX, lz: BED_LZ, label: 'Sleep', reach: 3.15 },
         { kind: 'crystal', lx: 0, lz: CHAMBER_CENTER_LZ, label: 'Skills', reach: 3.55 },
+        { kind: 'crafting', lx: CRAFT_LX, lz: CRAFT_LZ, label: 'Craft', reach: 3.05 },
         { kind: 'exit', lx: 0, lz: exitLZ, label: 'Exit', reach: 3.0 },
       ];
       if (!ch.chestOpened) {

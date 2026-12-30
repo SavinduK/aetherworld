@@ -1,10 +1,19 @@
 import * as THREE from 'three';
-import { CHUNK_SIZE, SolidCollider } from '../types';
+import { CHUNK_SIZE, SEA_LEVEL, SolidCollider } from '../types';
+import { mix32 } from '../noise';
+import { sampleTerrainFull } from '../terrainMath';
+import {
+  getMagicRuinsNearBounds,
+  RUIN_PROP_CLEARING_RADIUS,
+  RUIN_TREE_CLEARING_RADIUS,
+} from '../structures/magicRuins';
 import {
   ChunkVegetationState,
+  computeSuitability,
   generateChunkVegetation,
   PlantInstance,
   stepChunkVegetation,
+  tryCreateDynamicPlant,
 } from './simulation';
 import { VEG_CELL_SIZE, VEG_GRID_DIM } from './environment';
 import { ALL_SPECIES, SPECIES_BY_ID, SpeciesDefinition, SpeciesId } from './species';
@@ -1324,13 +1333,14 @@ export class VegetationRenderer {
   private lastOriginZ = 0;
   private packsDirty = true;
   private simAccumSec = 0;
+  private nextDynamicId = 0x70000000;
   private removedFilter: ((plantId: number) => boolean) | null = null;
 
   // Distance culling thresholds tuned for 30+ fps on phones
   private readonly treeNearDist: number;
   private readonly treeFarDist: number;
   private readonly understoryDist: number;
-  private readonly gameSecondsPerDay = 120;
+  private readonly gameSecondsPerDay = 30;
 
   constructor(
     scene: THREE.Scene,
@@ -1496,6 +1506,7 @@ export class VegetationRenderer {
     this.queuedKeys.clear();
     this.lastCenterCx = Number.NaN;
     this.lastCenterCz = Number.NaN;
+    this.nextDynamicId = mix32(seedHash ^ 0x51a7f3) | 0x40000000;
     this.packsDirty = true;
     this.hideAllInstances();
   }
@@ -1591,6 +1602,159 @@ export class VegetationRenderer {
       }
     }
     return count;
+  }
+
+  /**
+   * Collect living fruiting plants (mature or old, non-removed) within `radius` metres of `(gx, gz)`.
+   */
+  public getLoadedFruitingPlantsNear(
+    gx: number,
+    gz: number,
+    radius: number,
+    out: PlantInstance[],
+  ): number {
+    let count = 0;
+    const minCx = Math.floor((gx - radius - 2) / CHUNK_SIZE);
+    const maxCx = Math.floor((gx + radius + 2) / CHUNK_SIZE);
+    const minCz = Math.floor((gz - radius - 2) / CHUNK_SIZE);
+    const maxCz = Math.floor((gz + radius + 2) / CHUNK_SIZE);
+    const rSq = radius * radius;
+    const rf = this.removedFilter;
+
+    for (let cz = minCz; cz <= maxCz; cz++) {
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        const chunk = this.chunks.get(chunkKey(cx, cz));
+        if (!chunk) continue;
+        const plants = chunk.plants;
+        for (let i = 0; i < plants.length; i++) {
+          const p = plants[i];
+          if (p.stage !== 'mature' && p.stage !== 'old') continue;
+          if (rf && rf(p.id)) continue;
+          const sp = SPECIES_BY_ID[p.speciesId];
+          if (!sp.future.fruitKind) continue;
+          const dx = p.x - gx;
+          if (dx > radius || dx < -radius) continue;
+          const dz = p.z - gz;
+          if (dz > radius || dz < -radius) continue;
+          if (dx * dx + dz * dz > rSq) continue;
+          if (count < out.length) out[count] = p;
+          else out.push(p);
+          count++;
+        }
+      }
+    }
+    return count;
+  }
+
+  /**
+   * Evaluate environmental suitability (0..1) for germinating `speciesId` at world `(gx, gz)`.
+   */
+  public getSuitabilityAt(
+    speciesId: SpeciesId,
+    gx: number,
+    gz: number,
+    moistureBonus = 0,
+  ): number | null {
+    const cx = Math.floor(gx / CHUNK_SIZE);
+    const cz = Math.floor(gz / CHUNK_SIZE);
+    const chunk = this.chunks.get(chunkKey(cx, cz));
+    if (!chunk) return null;
+    const lx = gx - chunk.env.worldOriginX;
+    const lz = gz - chunk.env.worldOriginZ;
+    const cellX = Math.max(0, Math.min(VEG_GRID_DIM - 1, Math.floor(lx / VEG_CELL_SIZE)));
+    const cellZ = Math.max(0, Math.min(VEG_GRID_DIM - 1, Math.floor(lz / VEG_CELL_SIZE)));
+    const ci = cellZ * VEG_GRID_DIM + cellX;
+    if (chunk.env.inWater[ci] === 1) return 0;
+    const sp = SPECIES_BY_ID[speciesId];
+    const suit = computeSuitability(
+      sp,
+      chunk.env.sunlight[ci],
+      Math.min(1, chunk.env.soilMoisture[ci] + moistureBonus),
+      chunk.env.temperature[ci],
+    );
+    return suit.limiting;
+  }
+
+  /**
+   * Attempt to germinate a new seedling at world `(gx, gz)` inside a loaded chunk.
+   * Respects water, Magic Ruin clearings, cross-chunk neighbor spacing, and environmental suitability.
+   */
+  public spawnDynamicPlant(
+    speciesId: SpeciesId,
+    gx: number,
+    gz: number,
+    initialAgeDays = 0.25,
+    minSuitability = 0.30,
+    spacingFactor = 0.56,
+    moistureBonus = 0,
+  ): PlantInstance | null {
+    const cx = Math.floor(gx / CHUNK_SIZE);
+    const cz = Math.floor(gz / CHUNK_SIZE);
+    const chunk = this.chunks.get(chunkKey(cx, cz));
+    if (!chunk) return null;
+
+    const sp = SPECIES_BY_ID[speciesId];
+    const ruinClear =
+      sp.layer === 'canopy' ? RUIN_TREE_CLEARING_RADIUS : RUIN_PROP_CLEARING_RADIUS;
+    const ruins = getMagicRuinsNearBounds(
+      gx - ruinClear,
+      gx + ruinClear,
+      gz - ruinClear,
+      gz + ruinClear,
+      this.seedHash,
+    );
+    for (let i = 0; i < ruins.length; i++) {
+      const dx = gx - ruins[i].x;
+      const dz = gz - ruins[i].z;
+      if (dx * dx + dz * dz < ruinClear * ruinClear) return null;
+    }
+
+    const exact = sampleTerrainFull(gx, gz, this.seedHash);
+    if (exact.inLake || exact.height < SEA_LEVEL + sp.minAboveWater) return null;
+
+    // Cross-chunk neighbor check so border seedlings don't overlap neighboring chunk trees
+    const reqRadius = Math.max(sp.layer === 'canopy' ? 3.8 : 1.5, sp.spacing * spacingFactor);
+    const reqSq = reqRadius * reqRadius;
+    const minCx = Math.floor((gx - reqRadius) / CHUNK_SIZE);
+    const maxCx = Math.floor((gx + reqRadius) / CHUNK_SIZE);
+    const minCz = Math.floor((gz - reqRadius) / CHUNK_SIZE);
+    const maxCz = Math.floor((gz + reqRadius) / CHUNK_SIZE);
+    const rf = this.removedFilter;
+    for (let ncz = minCz; ncz <= maxCz; ncz++) {
+      for (let ncx = minCx; ncx <= maxCx; ncx++) {
+        if (ncx === cx && ncz === cz) continue;
+        const nc = this.chunks.get(chunkKey(ncx, ncz));
+        if (!nc) continue;
+        const nPlants = nc.plants;
+        for (let i = 0; i < nPlants.length; i++) {
+          const other = nPlants[i];
+          if (other.stage === 'dead') continue;
+          if (rf && rf(other.id)) continue;
+          if (SPECIES_BY_ID[other.speciesId].layer !== sp.layer) continue;
+          const dx = other.x - gx;
+          const dz = other.z - gz;
+          if (dx * dx + dz * dz < reqSq) return null;
+        }
+      }
+    }
+
+    const id = this.nextDynamicId++;
+    const created = tryCreateDynamicPlant(
+      chunk,
+      speciesId,
+      gx,
+      gz,
+      exact.height,
+      id,
+      initialAgeDays,
+      minSuitability,
+      spacingFactor,
+      moistureBonus,
+    );
+    if (created) {
+      this.packsDirty = true;
+    }
+    return created;
   }
 
   /** Read 2 m environment conditions from loaded vegetation chunk grids (for fire spread). */
@@ -1834,6 +1998,14 @@ export class VegetationRenderer {
         if (!pool) continue;
 
         let drawScale = p.scale;
+        if (p.stage === 'dead' && p.deadDays !== undefined) {
+          const decayLimit = isCanopy ? 16 : 8;
+          const fadeStart = decayLimit * 0.65;
+          if (p.deadDays > fadeStart) {
+            const t = Math.min(1, (p.deadDays - fadeStart) / (decayLimit - fadeStart));
+            drawScale *= Math.max(0.25, 1 - t * 0.72);
+          }
+        }
         if (!isCanopy) {
           const d = Math.sqrt(dSq);
           if (d > underFadeStart) {

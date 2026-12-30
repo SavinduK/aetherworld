@@ -21,6 +21,16 @@ import { getSpawnMagicRuin } from './structures/magicRuins';
 import { MagicRuinRenderer } from './structures/ruinRenderer';
 import { ChamberInteractTarget, ChamberSpawnPoint, SecretChamberSystem } from './structures/secretChamber';
 import { AnimalSystem } from './animals/animalSystem';
+import { SeedDisperserSystem } from './animals/dispersers';
+import {
+  CraftingRecipe,
+  INVENTORY_SLOT_COUNT,
+  InventorySnapshot,
+  InventoryStore,
+  ITEM_DEFS,
+  MAX_HUNGER,
+  SPECIES_TO_FRUIT_ITEM,
+} from './crafting/inventory';
 import { OrbPlayerOutcome, SoulGuardianSystem } from './enemies/soulGuardian';
 import {
   CHUNK_SIZE,
@@ -33,6 +43,7 @@ import {
 import { createHorizonOceanMesh, createWaterMaterials, WaterMaterialSet } from './water';
 import { RockRenderer } from './rocks';
 import { VegetationRenderer } from './vegetation/renderer';
+import { EcosystemSystem } from './vegetation/fruits';
 import { WizardHands } from './wizardHands';
 import { Damageable, DamageEvent } from './interaction/damageable';
 import {
@@ -56,6 +67,7 @@ export interface EngineCallbacks {
   onModeChange: (mode: GameMode) => void;
   onContextLost: (lost: boolean) => void;
   onSkillUpdate?: (snapshot: SkillTreeSnapshot, shieldJustUnlocked?: boolean) => void;
+  onInventoryUpdate?: (snapshot: InventorySnapshot) => void;
 }
 
 export class TerrainEngine {
@@ -67,17 +79,20 @@ export class TerrainEngine {
   private readonly horizonOcean: THREE.Mesh;
   private readonly chunkManager: ChunkManager;
   private readonly vegetation: VegetationRenderer;
+  private readonly ecosystem: EcosystemSystem;
   private readonly rocks: RockRenderer;
   private readonly ruins: MagicRuinRenderer;
   private readonly chambers: SecretChamberSystem;
   private readonly guardians: SoulGuardianSystem;
   private readonly animals: AnimalSystem;
+  private readonly dispersers: SeedDisperserSystem;
   private readonly interaction: WorldInteractionSystem;
   private readonly player: PlayerController;
   private readonly wizardHands: WizardHands;
   private readonly lightning: LightningAttack;
   private readonly shieldVisual: ShieldSpellVisual;
   private readonly skills: SkillProgressionStore;
+  private readonly inventory = new InventoryStore();
   private readonly audio: TerrainAudio;
 
   private seed = DEFAULT_SEED;
@@ -96,6 +111,9 @@ export class TerrainEngine {
   private shieldBreakLock = 0;
   private shieldCastRejected = false;
   private pulseCooldown = 0;
+  private toolSwingCooldown = 0;
+  private starveToastCooldown = 0;
+  private logHandsToastCooldown = 0;
   private logToastSeq = 0;
   private logToastText: string | null = null;
   private logToastTimer = 0;
@@ -106,6 +124,7 @@ export class TerrainEngine {
   private spawnPlatformY = 0;
   private customSpawn: ChamberSpawnPoint | null = null;
   private activeInteract: ChamberInteractTarget | null = null;
+  private nearbyFruit: { id: number; speciesId: import('./vegetation/species').SpeciesId; name: string; x: number; y: number; z: number } | null = null;
   private undergroundFactor = 0;
   private ruinCenterX = 0;
   private ruinCenterZ = 0;
@@ -190,6 +209,20 @@ export class TerrainEngine {
       this.rig.renderer.capabilities.getMaxAnisotropy(),
     );
 
+    this.ecosystem = new EcosystemSystem(
+      this.rig.scene,
+      this.vegetation,
+      this.seedHash,
+      this.rig.isMobile,
+    );
+
+    this.dispersers = new SeedDisperserSystem(
+      this.rig.scene,
+      this.ecosystem,
+      this.seedHash,
+      this.rig.isMobile,
+    );
+
     this.rocks = new RockRenderer(
       this.rig.scene,
       this.seedHash,
@@ -215,17 +248,26 @@ export class TerrainEngine {
       this.vegetation,
       this.seedHash,
       {
+        canCollectLog: () => !this.inventory.isHoldingLog(),
+        onLogHandsFull: () => {
+          this.showToast('Hands full · press G to drop log', 1.8);
+        },
         onLogCollect: () => {
-          this.logToastSeq++;
-          this.logToastText = '+1 log';
-          this.logToastTimer = 1.5;
+          this.inventory.pickUpLog();
+          this.syncMainHandVisual();
+          this.notifyInventory();
+          this.showToast('+1 Wood Log (Main Hand)', 1.8);
           this.audio.playLogPickup();
           this.emitHud();
         },
+        canCollectShard: () => this.inventory.canAddItem('stone_shard', 1),
+        onShardBagFull: () => {
+          this.showToast('Inventory full', 1.6);
+        },
         onShardCollect: () => {
-          this.logToastSeq++;
-          this.logToastText = '+1 stone shard';
-          this.logToastTimer = 1.5;
+          this.inventory.addItem('stone_shard', 1);
+          this.notifyInventory();
+          this.showToast('+1 Stone Shard', 1.5);
           this.audio.playLogPickup();
           this.emitHud();
         },
@@ -368,8 +410,103 @@ export class TerrainEngine {
 
     this.lastTime = performance.now();
     this.callbacks.onSkillUpdate?.(this.skills.getSnapshot(), false);
+    this.notifyInventory();
     this.emitHud();
     this.tick();
+  }
+
+  private syncMainHandVisual(): void {
+    const hand = this.inventory.getMainHand();
+    if (hand.kind === 'log') {
+      this.wizardHands.setMainHandItem('log');
+    } else if (hand.kind === 'tool') {
+      this.wizardHands.setMainHandItem(hand.id);
+    } else {
+      this.wizardHands.setMainHandItem('none');
+    }
+  }
+
+  private notifyInventory(): void {
+    this.syncMainHandVisual();
+    this.callbacks.onInventoryUpdate?.(this.inventory.getSnapshot());
+  }
+
+  public getInventorySnapshot(): InventorySnapshot {
+    return this.inventory.getSnapshot();
+  }
+
+  public eatInventorySlot(slotIndex: number): void {
+    const res = this.inventory.eatFromSlot(slotIndex);
+    if (!res) return;
+    if (!res.ate) {
+      this.showToast('Already full', 1.4);
+      return;
+    }
+    this.audio.playLogPickup();
+    this.notifyInventory();
+    this.showToast(`Ate ${res.itemName} · +${Math.round(res.restored)}% hunger`, 1.8);
+    this.emitHud();
+  }
+
+  public toggleEquipInventorySlot(slotIndex: number): void {
+    const res = this.inventory.toggleEquipTool(slotIndex);
+    if (!res) return;
+    this.audio.playCrystalChime();
+    this.notifyInventory();
+    const def = ITEM_DEFS[res.id];
+    this.showToast(res.equipped ? `Equipped ${def.name}` : `Stowed ${def.name}`, 1.6);
+    this.emitHud();
+  }
+
+  public dropInventorySlotOne(slotIndex: number): void {
+    const id = this.inventory.dropSlotOne(slotIndex);
+    if (!id) return;
+    this.notifyInventory();
+    this.showToast(`Dropped 1 ${ITEM_DEFS[id].name}`, 1.4);
+    this.emitHud();
+  }
+
+  /** Drop carried log onto the ground in front of the player (G key or Inventory button). */
+  public dropHeldItem(): void {
+    if (this.inventory.isHoldingLog()) {
+      this.inventory.dropLog();
+      const fwdX = Math.sin(this.player.yaw);
+      const fwdZ = -Math.cos(this.player.yaw);
+      this.interaction.spawnDroppedLog(
+        this.player.globalX + fwdX * 1.9,
+        this.player.globalZ + fwdZ * 1.9,
+        this.player.yaw,
+      );
+      this.audio.playWoodHit(0.45);
+      this.notifyInventory();
+      this.showToast('Dropped Wood Log', 1.5);
+      this.emitHud();
+      return;
+    }
+    const hand = this.inventory.getMainHand();
+    if (hand.kind === 'tool') {
+      this.inventory.toggleEquipTool(hand.slotIndex);
+      this.notifyInventory();
+      this.showToast(`Stowed ${ITEM_DEFS[hand.id].name}`, 1.4);
+      this.emitHud();
+    }
+  }
+
+  public craftRecipe(recipeId: CraftingRecipe['id']): void {
+    const res = this.inventory.craft(recipeId);
+    if (!res.ok || !res.recipe) {
+      this.audio.playManaFizzle();
+      this.showToast(res.reason ?? 'Cannot craft', 1.8);
+      return;
+    }
+    this.audio.playSkillUnlock();
+    this.notifyInventory();
+    const label =
+      res.recipe.outputCount > 1
+        ? `Crafted ${res.recipe.outputCount} ${res.recipe.name}`
+        : `Crafted ${res.recipe.name}`;
+    this.showToast(label, 2.2);
+    this.emitHud();
   }
 
   private syncCombatStats(): void {
@@ -450,6 +587,8 @@ export class TerrainEngine {
   private respawnOnDefeat(): void {
     this.life = Math.round(MAX_LIFE * 0.5);
     this.mana = MAX_MANA;
+    this.inventory.hunger = Math.max(this.inventory.hunger, 30);
+    this.notifyInventory();
     this.manaExhausted = false;
     this.manaRegenCooldown = 0;
     this.isCasting = false;
@@ -549,7 +688,26 @@ export class TerrainEngine {
   }
 
   public interact(): void {
-    if (this.mode !== 'playing' || !this.activeInteract) return;
+    if (this.mode !== 'playing') return;
+    if (!this.activeInteract && this.nearbyFruit) {
+      const f = this.nearbyFruit;
+      const itemId = SPECIES_TO_FRUIT_ITEM[f.speciesId];
+      if (!itemId) return;
+      if (!this.inventory.canAddItem(itemId, 1)) {
+        this.showToast('Inventory full', 1.6);
+        return;
+      }
+      if (this.ecosystem.takeFruit(f.id)) {
+        this.inventory.addItem(itemId, 1);
+        this.audio.playLogPickup();
+        this.notifyInventory();
+        this.showToast(`+1 ${f.name}`, 1.6);
+        this.nearbyFruit = null;
+        this.emitHud();
+      }
+      return;
+    }
+    if (!this.activeInteract) return;
     const t = this.activeInteract;
     if (t.kind === 'enter') {
       const sp = this.chambers.getEnterSpawnPoint(t.ruinId);
@@ -578,10 +736,14 @@ export class TerrainEngine {
         return;
       }
       this.heal(20);
+      this.inventory.hunger = Math.max(0, this.inventory.hunger - 12);
+      this.notifyInventory();
       const sp = this.chambers.getBedSpawnPoint(t.ruinId);
       if (sp) this.customSpawn = sp;
-      // Advance smoothly to crisp morning (06:30)
+      // Advance smoothly to crisp morning (06:30) and nudge ecosystem growth
       this.timeOfDay = 6.5 / 24;
+      this.vegetation.advanceDays(6);
+      this.ecosystem.advanceTime(25);
       const tod = this.rig.updateTimeOfDay(this.timeOfDay, this.undergroundFactor);
       this.isNight = tod.isNight;
       this.timePhase = tod.phase;
@@ -589,9 +751,20 @@ export class TerrainEngine {
       this.showToast('Morning · +20 HP · Spawn set', 2.6);
     } else if (t.kind === 'chest') {
       if (this.chambers.openChest(t.ruinId)) {
+        const addedShards = this.inventory.addItem('stone_shard', 2);
+        const addedApples = this.inventory.addItem('fruit_apple', 2);
+        this.notifyInventory();
         this.audio.playChestOpen();
-        this.showToast('Chest opened', 2.2);
+        const parts: string[] = [];
+        if (addedShards > 0) parts.push(`+${addedShards} stone shards`);
+        if (addedApples > 0) parts.push(`+${addedApples} apples`);
+        this.showToast(parts.length > 0 ? `Chest · ${parts.join(', ')}` : 'Chest opened', 2.6);
+        this.emitHud();
       }
+    } else if (t.kind === 'crafting') {
+      this.audio.playCrystalChime();
+      this.notifyInventory();
+      this.setMode('crafting');
     } else if (t.kind === 'crystal') {
       const unlockedShield = this.skills.touchCrystal();
       this.syncCombatStats();
@@ -722,6 +895,9 @@ export class TerrainEngine {
     this.spawnPlatformY = spawnRuin.platformY;
     this.customSpawn = null;
     this.activeInteract = null;
+    this.nearbyFruit = null;
+    this.inventory.reset();
+    this.notifyInventory();
     this.undergroundFactor = 0;
     this.timeOfDay = 14.5 / 24;
     this.timePhase = 'day';
@@ -735,6 +911,7 @@ export class TerrainEngine {
 
     this.chunkManager.resetSeed(this.seedHash, originX, originZ);
     this.vegetation.resetSeed(this.seedHash);
+    this.ecosystem.resetSeed(this.seedHash);
     this.rocks.resetSeed(this.seedHash);
     this.ruins.resetSeed(this.seedHash);
     this.chambers.resetSeed();
@@ -745,6 +922,8 @@ export class TerrainEngine {
     this.guardians.resetSeed(this.seedHash);
     this.animals.resetSeed(this.seedHash);
     this.animals.setSafeZone(this.ruinCenterX, this.ruinCenterZ);
+    this.dispersers.resetSeed(this.seedHash);
+    this.dispersers.setSafeZone(this.ruinCenterX, this.ruinCenterZ);
     this.callbacks.onSkillUpdate?.(this.skills.getSnapshot(), false);
     this.player.teleport(this.spawnX, this.spawnZ, this.seedHash, this.spawnYaw, -0.06);
     this.ruins.update(this.elapsed, this.ruinCenterX, this.ruinCenterZ, originX, originZ);
@@ -873,7 +1052,41 @@ export class TerrainEngine {
       this.blockHeldTime = 0;
     }
 
-    if (wantsCast && !this.isBlocking && !this.manaExhausted && this.mana > 0.1) {
+    const hand = this.inventory.getMainHand();
+    this.toolSwingCooldown = Math.max(0, this.toolSwingCooldown - dt);
+    this.logHandsToastCooldown = Math.max(0, this.logHandsToastCooldown - dt);
+
+    // If holding a Wood Log or Flint Tool in main hand, Left-click/Action swings/uses it instead of Shock Spell
+    if (hand.kind === 'log') {
+      this.isCasting = false;
+      if (wantsCast && !this.isBlocking && this.logHandsToastCooldown <= 0) {
+        this.logHandsToastCooldown = 2.0;
+        this.showToast('Carrying Wood Log · press G to drop', 1.6);
+      }
+    } else if (hand.kind === 'tool') {
+      this.isCasting = false;
+      if (wantsCast && !this.isBlocking && this.toolSwingCooldown <= 0) {
+        this.toolSwingCooldown = hand.id === 'flint_knife' ? 0.28 : 0.42;
+        this.wizardHands.triggerToolSwing();
+        const res = this.interaction.swingToolAtCrosshair(
+          hand.id,
+          this.rig.camera,
+          this.chunkManager.originX,
+          this.chunkManager.originZ,
+          this.player.globalX,
+          this.player.globalZ,
+        );
+        if (res.hit) {
+          const wear = this.inventory.damageEquippedTool(1);
+          this.notifyInventory();
+          if (wear?.broke) {
+            this.audio.playStoneBreak(0.6);
+            this.showToast(`${wear.name} broke!`, 2.0);
+          }
+          this.emitHud();
+        }
+      }
+    } else if (wantsCast && !this.isBlocking && !this.manaExhausted && this.mana > 0.1) {
       this.isCasting = true;
       this.mana = Math.max(0, this.mana - stats.shockManaDrainPerSec * dt);
       this.manaRegenCooldown = MANA_REGEN_DELAY;
@@ -890,15 +1103,32 @@ export class TerrainEngine {
       }
     } else {
       this.isCasting = false;
-      if (!this.isBlocking) {
-        if (this.manaRegenCooldown > 0) {
-          this.manaRegenCooldown = Math.max(0, this.manaRegenCooldown - dt);
-        } else if (this.mana < MAX_MANA) {
-          this.mana = Math.min(MAX_MANA, this.mana + MANA_REGEN_PER_SEC * dt);
-          if (this.manaExhausted && this.mana >= MANA_RECOVER_THRESHOLD) {
-            this.manaExhausted = false;
-          }
+    }
+
+    if (!this.isCasting && !this.isBlocking) {
+      if (this.manaRegenCooldown > 0) {
+        this.manaRegenCooldown = Math.max(0, this.manaRegenCooldown - dt);
+      } else if (this.mana < MAX_MANA) {
+        this.mana = Math.min(MAX_MANA, this.mana + MANA_REGEN_PER_SEC * dt);
+        if (this.manaExhausted && this.mana >= MANA_RECOVER_THRESHOLD) {
+          this.manaExhausted = false;
         }
+      }
+    }
+
+    // Gentle hunger drain while actively exploring
+    if (this.mode === 'playing') {
+      const drain = this.player.sprinting ? 1.05 : this.player.isMoving ? 0.58 : 0.34;
+      this.inventory.hunger = Math.max(0, this.inventory.hunger - drain * dt);
+      if (this.inventory.hunger <= 0) {
+        this.takeDamage(1.6 * dt);
+        this.starveToastCooldown -= dt;
+        if (this.starveToastCooldown <= 0) {
+          this.starveToastCooldown = 4.0;
+          this.showToast('Hungry · eat a fruit from Inventory (I)', 2.2);
+        }
+      } else if (this.starveToastCooldown > 0) {
+        this.starveToastCooldown = 0;
       }
     }
 
@@ -946,6 +1176,11 @@ export class TerrainEngine {
 
   private emitHud(): void {
     const snap = this.skills.getSnapshot();
+    const hand = this.inventory.getMainHand();
+    const usedSlots = INVENTORY_SLOT_COUNT - this.inventory.freeSlotCount();
+    const prompt =
+      this.activeInteract?.label ?? (this.nearbyFruit ? `Pick up ${this.nearbyFruit.name}` : null);
+    const promptKey = this.activeInteract?.key ?? (this.nearbyFruit ? 'E' : null);
     this.callbacks.onHudUpdate({
       life: Math.round(this.life),
       maxLife: MAX_LIFE,
@@ -958,8 +1193,8 @@ export class TerrainEngine {
       pointerLocked: this.player.pointerLocked,
       logToastSeq: this.logToastSeq,
       logToastText: this.logToastText,
-      interactPrompt: this.activeInteract?.label ?? null,
-      interactKey: this.activeInteract?.key ?? null,
+      interactPrompt: prompt,
+      interactKey: promptKey,
       xp: snap.xp,
       shieldUnlocked: this.skills.hasSkill('shield_base'),
       isBlocking: this.isBlocking,
@@ -969,6 +1204,14 @@ export class TerrainEngine {
       clockText: this.formatClockText(this.timeOfDay),
       timePhase: this.timePhase,
       isNight: this.isNight,
+      hunger: Math.round(this.inventory.hunger),
+      maxHunger: MAX_HUNGER,
+      heldLog: hand.kind === 'log',
+      heldToolName: hand.kind === 'tool' ? ITEM_DEFS[hand.id].name : null,
+      heldToolDurPct:
+        hand.kind === 'tool' ? (hand.durability / Math.max(1, hand.maxDurability)) * 100 : null,
+      bagUsedSlots: usedSlots,
+      bagTotalSlots: INVENTORY_SLOT_COUNT,
     });
   }
 
@@ -1091,14 +1334,20 @@ export class TerrainEngine {
       this.undergroundFactor = THREE.MathUtils.damp(this.undergroundFactor, targetUnderground, 5.5, dt);
       const prevInteractKind = this.activeInteract?.kind ?? null;
       const prevInteractRuin = this.activeInteract?.ruinId ?? -1;
+      const prevFruitId = this.nearbyFruit?.id ?? -1;
       this.activeInteract = this.chambers.findNearestInteractable(
         this.player.globalX,
         this.player.globalZ,
         this.player.globalY - EYE_HEIGHT,
       );
+      this.nearbyFruit =
+        !this.activeInteract && this.undergroundFactor < 0.35
+          ? this.ecosystem.findNearestFallenFruit(this.player.globalX, this.player.globalZ, 2.55)
+          : null;
       if (
         (this.activeInteract?.kind ?? null) !== prevInteractKind ||
-        (this.activeInteract?.ruinId ?? -1) !== prevInteractRuin
+        (this.activeInteract?.ruinId ?? -1) !== prevInteractRuin ||
+        (this.nearbyFruit?.id ?? -1) !== prevFruitId
       ) {
         this.emitHud();
       }
@@ -1239,6 +1488,27 @@ export class TerrainEngine {
       surfaceCombatActive,
     );
 
+    this.ecosystem.update(
+      dt,
+      this.elapsed,
+      this.mode === 'title' ? this.spawnX : this.player.globalX,
+      this.mode === 'title' ? this.spawnZ : this.player.globalZ,
+      this.chunkManager.originX,
+      this.chunkManager.originZ,
+      ug,
+    );
+
+    this.dispersers.update(
+      dt,
+      this.elapsed,
+      this.mode === 'title' ? this.spawnX : this.player.globalX,
+      this.mode === 'title' ? this.spawnZ : this.player.globalZ,
+      this.chunkManager.originX,
+      this.chunkManager.originZ,
+      ug,
+      this.isNight,
+    );
+
     this.animals.update(
       dt,
       this.elapsed,
@@ -1323,12 +1593,14 @@ export class TerrainEngine {
     this.shieldVisual.dispose();
     this.lightning.dispose();
     this.wizardHands.dispose();
+    this.dispersers.dispose();
     this.animals.dispose();
     this.guardians.dispose();
     this.interaction.dispose();
     this.chambers.dispose();
     this.ruins.dispose();
     this.rocks.dispose();
+    this.ecosystem.dispose();
     this.vegetation.dispose();
     this.chunkManager.dispose();
     this.horizonOcean.geometry.dispose();

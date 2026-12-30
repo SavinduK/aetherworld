@@ -102,7 +102,11 @@ interface FlyingShard {
 
 export interface InteractionCallbacks {
   onLogCollect: (logId: number, totalCollected: number) => void;
+  onLogHandsFull?: () => void;
+  canCollectLog?: () => boolean;
   onShardCollect: (shardId: number, totalCollected: number) => void;
+  onShardBagFull?: () => void;
+  canCollectShard?: () => boolean;
   onWoodHit: (strength: number) => void;
   onTreeCrash: (strength: number) => void;
   onStoneHit: (strength: number) => void;
@@ -324,6 +328,7 @@ export class WorldInteractionSystem {
   private shockDamage = LIGHTNING_DAMAGE_PER_PULSE;
   private chainEnabled = false;
   private rngState = 9001;
+  private fullNoticeCooldown = 0;
 
   constructor(
     scene: THREE.Scene,
@@ -367,6 +372,76 @@ export class WorldInteractionSystem {
   public setShockConfig(damagePerPulse: number, chainEnabled: boolean): void {
     this.shockDamage = Math.max(1, damagePerPulse);
     this.chainEnabled = chainEnabled;
+  }
+
+  /** Place a dropped wood log gently onto the terrain in front of the player. */
+  public spawnDroppedLog(gx: number, gz: number, yaw: number): void {
+    const gY = sampleTerrainFull(gx, gz, this.seedHash).height;
+    const radius = 0.24;
+    const length = 1.65;
+    this.store.addLog({
+      id: this.store.allocateId(),
+      x: gx,
+      y: gY + radius * 0.85,
+      z: gz,
+      rotY: yaw + Math.PI * 0.5,
+      radius,
+      length,
+      barkHex: '#856347',
+      collected: false,
+    });
+  }
+
+  /**
+   * Perform a close-range melee strike with a Flint Knife or Flint Axe.
+   * Returns `{ hit: boolean, targetKind }` so durability drops only on real strikes.
+   */
+  public swingToolAtCrosshair(
+    toolId: 'flint_knife' | 'flint_axe',
+    camera: THREE.PerspectiveCamera,
+    originX: number,
+    originZ: number,
+    playerGX: number,
+    playerGZ: number,
+  ): { hit: boolean; targetKind: LightningHitResult['targetKind'] } {
+    const tmpHit: LightningHitResult = {
+      hit: false,
+      dist: 0,
+      hitX: 0,
+      hitY: 0,
+      hitZ: 0,
+      nx: 0,
+      ny: 1,
+      nz: 0,
+      targetKind: 'none',
+      plantId: -1,
+      fallenTrunkId: -1,
+      rockId: -1,
+      entityId: -1,
+    };
+    this.raycastCrosshair(camera, originX, originZ, tmpHit);
+    const reach = toolId === 'flint_axe' ? 4.35 : 3.65;
+    if (!tmpHit.hit || tmpHit.dist > reach || tmpHit.targetKind === 'terrain' || tmpHit.targetKind === 'none') {
+      return { hit: false, targetKind: 'none' };
+    }
+
+    const prevShock = this.shockDamage;
+    const prevChain = this.chainEnabled;
+    this.chainEnabled = false;
+    if (toolId === 'flint_axe') {
+      this.shockDamage =
+        tmpHit.targetKind === 'tree' || tmpHit.targetKind === 'fallen_trunk'
+          ? 64
+          : tmpHit.targetKind === 'rock'
+            ? 42
+            : 34;
+    } else {
+      this.shockDamage = tmpHit.targetKind === 'entity' ? 44 : 26;
+    }
+    this.applyLightningHit(tmpHit, playerGX, playerGZ);
+    this.shockDamage = prevShock;
+    this.chainEnabled = prevChain;
+    return { hit: true, targetKind: tmpHit.targetKind };
   }
 
   /** Register a future animal/creature so falling trees & spells can damage it via the shared interface. */
@@ -1574,6 +1649,14 @@ export class WorldInteractionSystem {
           if (dx * dx + dz * dz > rSq) continue;
           if (Math.abs(l.y - (playerGY - 1.1)) > 2.2) continue;
 
+          if (this.callbacks.canCollectLog && !this.callbacks.canCollectLog()) {
+            if (this.fullNoticeCooldown <= 0) {
+              this.fullNoticeCooldown = 2.0;
+              this.callbacks.onLogHandsFull?.();
+            }
+            continue;
+          }
+
           l.collected = true;
           this.totalLogsCollected++;
           this.callbacks.onLogCollect(l.id, this.totalLogsCollected);
@@ -1639,6 +1722,14 @@ export class WorldInteractionSystem {
           const dz = sh.z - playerGZ;
           if (dx * dx + dz * dz > rSq) continue;
           if (Math.abs(sh.y - (playerGY - 1.1)) > 2.2) continue;
+
+          if (this.callbacks.canCollectShard && !this.callbacks.canCollectShard()) {
+            if (this.fullNoticeCooldown <= 0) {
+              this.fullNoticeCooldown = 2.0;
+              this.callbacks.onShardBagFull?.();
+            }
+            continue;
+          }
 
           sh.collected = true;
           this.totalShardsCollected++;
@@ -1723,6 +1814,7 @@ export class WorldInteractionSystem {
     this.updateFallingTrees(dt, playerGX, playerGY, playerGZ);
     this.updateFlyingShards(dt);
     if (isPlaying) {
+      if (this.fullNoticeCooldown > 0) this.fullNoticeCooldown -= dt;
       this.collectNearbyLogs(playerGX, playerGY, playerGZ);
       this.collectNearbyShards(playerGX, playerGY, playerGZ);
     }

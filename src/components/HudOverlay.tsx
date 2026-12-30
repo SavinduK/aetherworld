@@ -1,4 +1,4 @@
-import { Moon, Pause, Sun, Sunrise, Sunset, Volume2, VolumeX } from 'lucide-react';
+import { Backpack, Moon, Pause, Sun, Sunrise, Sunset, Volume2, VolumeX } from 'lucide-react';
 import { GameHudState } from '../game/types';
 
 interface HudOverlayProps {
@@ -6,6 +6,7 @@ interface HudOverlayProps {
   muted: boolean;
   onToggleMute: () => void;
   onPause: () => void;
+  onOpenInventory: () => void;
   onInteract: () => void;
 }
 
@@ -14,10 +15,12 @@ export function HudOverlay({
   muted,
   onToggleMute,
   onPause,
+  onOpenInventory,
   onInteract,
 }: HudOverlayProps) {
   const lifePct = Math.max(0, Math.min(100, (hud.life / hud.maxLife) * 100));
   const manaPct = Math.max(0, Math.min(100, (hud.mana / hud.maxMana) * 100));
+  const hungerPct = Math.max(0, Math.min(100, (hud.hunger / hud.maxHunger) * 100));
 
   return (
     <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-4 md:p-5">
@@ -122,6 +125,67 @@ export function HudOverlay({
             </div>
           </div>
 
+          {/* Hunger Bar */}
+          <div className="flex items-center gap-2.5" aria-label="Hunger">
+            <svg
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              aria-hidden="true"
+              className="shrink-0"
+            >
+              <path d="M12 4.2C12.3 5.4 12.2 6.5 12 7.5" stroke="#c89a64" strokeWidth="1.6" strokeLinecap="round" />
+              <path d="M12.5 5.8C14.2 3.8 16.5 4 17 5.2C15.6 6.4 14 6.6 12.5 5.8Z" fill="#77bd4a" />
+              <path
+                d="M12 7.5C14.5 6.4 18.6 8 18.6 12.8C18.6 17.5 15.6 20.5 13.2 20.3C12.6 20.3 12.3 19.9 12 19.9C11.7 19.9 11.4 20.3 10.8 20.3C8.4 20.5 5.4 17.5 5.4 12.8C5.4 8 9.5 6.4 12 7.5Z"
+                fill={hungerPct < 20 ? '#d9483b' : '#f0b649'}
+                stroke="#ffe9a8"
+                strokeWidth="1.1"
+              />
+            </svg>
+            <div className="relative h-3 flex-1 overflow-hidden rounded-sm border border-white/16 bg-[#0b1318]">
+              <div
+                className="h-full transition-[width] duration-150 ease-out"
+                style={{
+                  width: `${hungerPct}%`,
+                  background:
+                    hungerPct < 20
+                      ? 'linear-gradient(90deg, #a82820 0%, #e05348 100%)'
+                      : 'linear-gradient(90deg, #c77d24 0%, #f0b649 100%)',
+                }}
+              />
+            </div>
+          </div>
+
+          {(hud.heldLog || hud.heldToolName) && (
+            <div className="mt-0.5 flex items-center justify-between gap-2 rounded border border-[#f5d080]/30 bg-[#0b1318]/90 px-2.5 py-1 text-[11px]">
+              <span className="truncate font-semibold text-[#ffe4a0]">
+                {hud.heldLog ? 'Wood Log' : hud.heldToolName}
+              </span>
+              {hud.heldLog ? (
+                <span className="shrink-0 rounded border border-[#f5d080]/40 bg-[#f5c768]/15 px-1 text-[9px] font-bold text-[#ffe29e]">
+                  G Drop
+                </span>
+              ) : hud.heldToolDurPct !== null ? (
+                <div className="h-1.5 w-12 shrink-0 overflow-hidden rounded-full bg-white/12">
+                  <div
+                    className="h-full transition-[width] duration-150"
+                    style={{
+                      width: `${Math.max(0, Math.min(100, hud.heldToolDurPct))}%`,
+                      backgroundColor:
+                        hud.heldToolDurPct > 55
+                          ? '#5fd368'
+                          : hud.heldToolDurPct > 25
+                            ? '#f0b649'
+                            : '#e4575d',
+                    }}
+                  />
+                </div>
+              ) : null}
+            </div>
+          )}
+
           {hud.shieldUnlocked && (
             <div
               className="pointer-events-none mt-0.5 flex items-center justify-between gap-2 rounded border border-white/14 bg-[#0b1318]/90 px-2.5 py-1"
@@ -184,6 +248,19 @@ export function HudOverlay({
             )}
             <span className="tabular-nums">{hud.clockText}</span>
           </div>
+
+          <button
+            type="button"
+            onClick={onOpenInventory}
+            aria-label="Open inventory"
+            title="Inventory (I)"
+            className="flex h-10 items-center gap-1.5 rounded-md border border-[#f5d080]/28 bg-[#14212a]/80 px-2.5 text-xs font-semibold text-[#f4f1e6] transition-colors hover:bg-[#1e313e]/92 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+          >
+            <Backpack className="h-4 w-4 text-[#ffd978]" />
+            <span className="tabular-nums text-[11px] text-[#dce4e8]">
+              {hud.bagUsedSlots}/{hud.bagTotalSlots}
+            </span>
+          </button>
 
           <button
             type="button"

@@ -36,7 +36,17 @@ export interface EnvRange {
 export interface FutureSpeciesHooks {
   canDisperseSeeds: boolean;
   canSpreadVegetatively: boolean;
-  fruitKind: 'apple' | 'date' | null;
+  fruitKind:
+    | 'apple'
+    | 'acorn'
+    | 'catkin'
+    | 'pinecone'
+    | 'fir_cone'
+    | 'date'
+    | 'cactus_fruit'
+    | 'spruce_cone'
+    | 'snow_berry'
+    | null;
   weatherSensitivity: number; // 0..1 future wind/storm/drought sensitivity
 }
 
@@ -138,10 +148,11 @@ export const ALL_SPECIES: readonly SpeciesDefinition[] = [
       barkColor: '#856347',
       barkColorAlt: '#725239',
       foliageColors: ['#2e6325', '#427f2e', '#65a23a'],
+      accentColor: '#8c6239',
       branchLevels: 3,
       variations: 4,
     },
-    future: { canDisperseSeeds: true, canSpreadVegetatively: false, fruitKind: null, weatherSensitivity: 0.45 },
+    future: { canDisperseSeeds: true, canSpreadVegetatively: false, fruitKind: 'acorn', weatherSensitivity: 0.45 },
   },
   {
     id: 'birch',
@@ -170,10 +181,11 @@ export const ALL_SPECIES: readonly SpeciesDefinition[] = [
       barkColor: '#ede7da',
       barkColorAlt: '#d9d1c2',
       foliageColors: ['#51852e', '#72a538', '#98c448'],
+      accentColor: '#c4be58',
       branchLevels: 3,
       variations: 4,
     },
-    future: { canDisperseSeeds: true, canSpreadVegetatively: false, fruitKind: null, weatherSensitivity: 0.55 },
+    future: { canDisperseSeeds: true, canSpreadVegetatively: false, fruitKind: 'catkin', weatherSensitivity: 0.55 },
   },
   {
     id: 'apple_tree',
@@ -303,10 +315,11 @@ export const ALL_SPECIES: readonly SpeciesDefinition[] = [
       barkColor: '#815f42',
       barkColorAlt: '#6e5037',
       foliageColors: ['#224e2b', '#306936', '#468642'],
+      accentColor: '#7f5634',
       branchLevels: 2,
       variations: 4,
     },
-    future: { canDisperseSeeds: true, canSpreadVegetatively: false, fruitKind: null, weatherSensitivity: 0.35 },
+    future: { canDisperseSeeds: true, canSpreadVegetatively: false, fruitKind: 'pinecone', weatherSensitivity: 0.35 },
   },
   {
     id: 'fir',
@@ -335,10 +348,11 @@ export const ALL_SPECIES: readonly SpeciesDefinition[] = [
       barkColor: '#7b5d47',
       barkColorAlt: '#694f3c',
       foliageColors: ['#1f4a31', '#2c623d', '#427c4a'],
+      accentColor: '#6c5938',
       branchLevels: 2,
       variations: 4,
     },
-    future: { canDisperseSeeds: true, canSpreadVegetatively: false, fruitKind: null, weatherSensitivity: 0.30 },
+    future: { canDisperseSeeds: true, canSpreadVegetatively: false, fruitKind: 'fir_cone', weatherSensitivity: 0.30 },
   },
   {
     id: 'alpine_grass',
@@ -403,10 +417,11 @@ export const ALL_SPECIES: readonly SpeciesDefinition[] = [
       barkColor: '#58824e',
       barkColorAlt: '#4b7042',
       foliageColors: ['#47703e', '#58854d', '#729e60'],
+      accentColor: '#cf4678',
       branchLevels: 2,
       variations: 4,
     },
-    future: { canDisperseSeeds: true, canSpreadVegetatively: false, fruitKind: null, weatherSensitivity: 0.15 },
+    future: { canDisperseSeeds: true, canSpreadVegetatively: false, fruitKind: 'cactus_fruit', weatherSensitivity: 0.15 },
   },
   {
     id: 'date_palm',
@@ -504,11 +519,11 @@ export const ALL_SPECIES: readonly SpeciesDefinition[] = [
       barkColor: '#775c48',
       barkColorAlt: '#664e3c',
       foliageColors: ['#244d41', '#326654', '#638880'],
-      accentColor: '#dce8f2',
+      accentColor: '#714f38',
       branchLevels: 2,
       variations: 4,
     },
-    future: { canDisperseSeeds: true, canSpreadVegetatively: false, fruitKind: null, weatherSensitivity: 0.25 },
+    future: { canDisperseSeeds: true, canSpreadVegetatively: false, fruitKind: 'spruce_cone', weatherSensitivity: 0.25 },
   },
   {
     id: 'dwarf_willow',
@@ -537,10 +552,11 @@ export const ALL_SPECIES: readonly SpeciesDefinition[] = [
       barkColor: '#817061',
       barkColorAlt: '#6e5f52',
       foliageColors: ['#4f6b5a', '#69866e', '#92a88f'],
+      accentColor: '#bc4669',
       branchLevels: 2,
       variations: 4,
     },
-    future: { canDisperseSeeds: true, canSpreadVegetatively: true, fruitKind: null, weatherSensitivity: 0.28 },
+    future: { canDisperseSeeds: true, canSpreadVegetatively: true, fruitKind: 'snow_berry', weatherSensitivity: 0.28 },
   },
   {
     id: 'tundra_grass',

@@ -67,6 +67,10 @@ export interface PlantInstance {
   cellIndex: number;
   /** Reserved hook for future stage (seed dispersal, grass spread, fruit). */
   reproCooldownDays: number;
+  /** Days spent dead before decaying back into soil so seedlings can take its place. */
+  deadDays?: number;
+  /** True if this plant germinated dynamically from a fallen fruit or seed disperser. */
+  isDynamic?: boolean;
 }
 
 export interface ChunkVegetationState {
@@ -612,11 +616,21 @@ export function stepChunkVegetation(chunk: ChunkVegetationState, dtDays: number)
   let changed = false;
   const { env, plants } = chunk;
 
-  for (let i = 0; i < plants.length; i++) {
+  for (let i = plants.length - 1; i >= 0; i--) {
     const p = plants[i];
-    if (p.stage === 'dead') continue;
-
     const sp = SPECIES_BY_ID[p.speciesId];
+
+    if (p.stage === 'dead') {
+      const deadDays = (p.deadDays ?? 0) + dtDays;
+      p.deadDays = deadDays;
+      const decayLimit = sp.layer === 'canopy' ? 16 : 8;
+      if (deadDays >= decayLimit) {
+        plants.splice(i, 1);
+        changed = true;
+      }
+      continue;
+    }
+
     const ci = p.cellIndex;
     const suit = computeSuitability(
       sp,
@@ -646,6 +660,9 @@ export function stepChunkVegetation(chunk: ChunkVegetationState, dtDays: number)
     if (nextStage !== p.stage || Math.abs(nextScale - p.scale) > 0.015) {
       p.stage = nextStage;
       p.scale = nextScale;
+      if (nextStage === 'dead') {
+        p.deadDays = 0;
+      }
       changed = true;
     }
   }
@@ -654,6 +671,113 @@ export function stepChunkVegetation(chunk: ChunkVegetationState, dtDays: number)
     chunk.dirty = true;
   }
   return changed;
+}
+
+/**
+ * Create a new living seedling dynamically inside a loaded chunk (from a fallen fruit
+ * or a seed-dispersing animal) after verifying environmental suitability & spacing.
+ */
+export function tryCreateDynamicPlant(
+  chunk: ChunkVegetationState,
+  speciesId: SpeciesId,
+  wx: number,
+  wz: number,
+  wy: number,
+  id: number,
+  initialAgeDays = 0.25,
+  minSuitability = 0.30,
+  spacingFactor = 0.56,
+  moistureBonus = 0,
+): PlantInstance | null {
+  const sp = SPECIES_BY_ID[speciesId];
+  const lx = wx - chunk.env.worldOriginX;
+  const lz = wz - chunk.env.worldOriginZ;
+  if (lx < 0.6 || lx > CHUNK_SIZE - 0.6 || lz < 0.6 || lz > CHUNK_SIZE - 0.6) return null;
+
+  const cellX = Math.max(0, Math.min(VEG_GRID_DIM - 1, Math.floor(lx / VEG_CELL_SIZE)));
+  const cellZ = Math.max(0, Math.min(VEG_GRID_DIM - 1, Math.floor(lz / VEG_CELL_SIZE)));
+  const ci = cellZ * VEG_GRID_DIM + cellX;
+
+  if (chunk.env.inWater[ci] === 1) return null;
+  if (
+    !passesHardPlacementRules(
+      sp,
+      wy,
+      chunk.env.slope[ci],
+      false,
+      chunk.env.wSnow[ci],
+    )
+  ) {
+    return null;
+  }
+
+  const effectiveMoisture = clamp01(chunk.env.soilMoisture[ci] + moistureBonus);
+  const suit = computeSuitability(
+    sp,
+    chunk.env.sunlight[ci],
+    effectiveMoisture,
+    chunk.env.temperature[ci],
+  );
+  if (suit.limiting < minSuitability) return null;
+
+  // Enforce spacing against existing same-layer living plants inside this chunk
+  const reqRadius = Math.max(sp.layer === 'canopy' ? 3.8 : 1.5, sp.spacing * spacingFactor);
+  const reqSq = reqRadius * reqRadius;
+  const plants = chunk.plants;
+  let dynamicCount = 0;
+  for (let i = 0; i < plants.length; i++) {
+    const other = plants[i];
+    if (other.isDynamic) dynamicCount++;
+    if (other.stage === 'dead') continue;
+    const otherSp = SPECIES_BY_ID[other.speciesId];
+    if (otherSp.layer !== sp.layer) continue;
+    const dx = other.x - wx;
+    const dz = other.z - wz;
+    if (dx * dx + dz * dz < reqSq) return null;
+  }
+
+  // Cap dynamic plants per chunk so long sessions stay fast on mobile
+  if (dynamicCount >= 36) return null;
+
+  const rRot = ((mix32(id ^ 0x51a7f3) >>> 0) / 4294967296);
+  const rScale = ((mix32(id ^ 0x9e3779) >>> 0) / 4294967296);
+  const rTiltX = ((mix32(id ^ 0x2c1b3c) >>> 0) / 4294967296);
+  const rTiltZ = ((mix32(id ^ 0x6f2d11) >>> 0) / 4294967296);
+  const rTint = ((mix32(id ^ 0xa41c27) >>> 0) / 4294967296);
+
+  const baseScale = 0.84 + rScale * 0.30;
+  const stage = computeGrowthStage(initialAgeDays, sp, 0);
+  const scale = baseScale * computeStageScale(initialAgeDays, sp, stage);
+
+  const plant: PlantInstance = {
+    id: id >>> 0,
+    speciesId,
+    variation: (id % 3) as 0 | 1 | 2,
+    x: wx,
+    y: wy,
+    z: wz,
+    rotationY: rRot * Math.PI * 2,
+    baseScale,
+    scale,
+    tiltX: (rTiltX - 0.5) * 0.08,
+    tiltZ: (rTiltZ - 0.5) * 0.08,
+    ageDays: initialAgeDays,
+    stage,
+    suitability: suit.limiting,
+    sunSuitability: suit.sunlight,
+    moistureSuitability: suit.moisture,
+    tempSuitability: suit.temperature,
+    stressDays: 0,
+    tintOffset: rTint * 2 - 1,
+    cellIndex: ci,
+    reproCooldownDays: 0,
+    deadDays: 0,
+    isDynamic: true,
+  };
+
+  plants.push(plant);
+  chunk.dirty = true;
+  return plant;
 }
 
 /**
