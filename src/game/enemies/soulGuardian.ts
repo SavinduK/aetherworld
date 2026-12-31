@@ -573,6 +573,29 @@ export class SoulGuardianSystem {
     this.lastScanZ = Number.NaN;
   }
 
+  public getDefeatedRuinIds(): number[] {
+    return Array.from(this.defeatedRuinIds);
+  }
+
+  public setDefeatedRuinIds(ids: readonly number[]): void {
+    this.defeatedRuinIds.clear();
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      if (!Number.isFinite(id)) continue;
+      this.defeatedRuinIds.add(id);
+      const existing = this.guardians.get(id);
+      if (existing) {
+        this.callbacks.onUnregisterTarget(existing.entityId);
+        this.scene.remove(existing.root);
+        for (const geo of existing.localGeos) geo.dispose();
+        for (const mat of existing.localMats) mat.dispose();
+        this.guardians.delete(id);
+      }
+    }
+    this.lastScanX = Number.NaN;
+    this.lastScanZ = Number.NaN;
+  }
+
   private clearOrbs(): void {
     for (const o of this.orbs) {
       this.scene.remove(o.group);
@@ -1162,6 +1185,7 @@ export class SoulGuardianSystem {
     originX: number,
     originZ: number,
     combatActive: boolean,
+    playerCrouching = false,
   ): void {
     this.lastOriginX = originX;
     this.lastOriginZ = originZ;
@@ -1306,10 +1330,11 @@ export class SoulGuardianSystem {
       }
 
       // State transitions
+      const effectiveAggro = playerCrouching ? AGGRO_RANGE * 0.4 : AGGRO_RANGE;
       if (!combatActive) {
         if (g.state !== 'idle') g.state = 'idle';
       } else if (g.state === 'idle') {
-        if (distToPlayer <= AGGRO_RANGE) {
+        if (distToPlayer <= effectiveAggro) {
           g.state = 'engaged';
           g.wakeDelay = Math.min(g.wakeDelay, INITIAL_WAKE_DELAY);
         }
@@ -1319,7 +1344,7 @@ export class SoulGuardianSystem {
           g.wakeDelay = INITIAL_WAKE_DELAY;
         } else {
           if (g.wakeDelay > 0) g.wakeDelay = Math.max(0, g.wakeDelay - actionDt);
-          if (g.wakeDelay <= 0 && g.cooldownTimer <= 0 && distToPlayer <= AGGRO_RANGE) {
+          if (g.wakeDelay <= 0 && g.cooldownTimer <= 0 && distToPlayer <= effectiveAggro) {
             g.state = 'windup';
             g.stateTimer = 0;
             g.firedThisCast = false;

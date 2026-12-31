@@ -11,7 +11,7 @@ export type LodLevel = 0 | 1 | 2 | 3 | 4;
 
 export type BiomeId = 'forest' | 'desert' | 'mountain' | 'snow';
 export type DebugMapMode = 'biome' | 'temperature' | 'moisture';
-export type GameMode = 'title' | 'playing' | 'paused' | 'skilltree' | 'inventory' | 'crafting';
+export type GameMode = 'title' | 'worlds' | 'controls' | 'playing' | 'paused' | 'skilltree' | 'inventory' | 'crafting' | 'spellcraft';
 
 export interface BiomeWeights {
   forest: number;
@@ -111,6 +111,7 @@ export interface GameHudState {
   isCasting: boolean;
   manaExhausted: boolean;
   sprinting: boolean;
+  crouching?: boolean;
   inWater: boolean;
   pointerLocked: boolean;
   logToastSeq: number;
@@ -133,6 +134,9 @@ export interface GameHudState {
   heldToolDurPct: number | null;
   bagUsedSlots: number;
   bagTotalSlots: number;
+  activeSpellName?: string | null;
+  activeSpellSlot?: 0 | 1 | 2;
+  holdingStaff?: boolean;
 }
 
 export interface SolidCollider {

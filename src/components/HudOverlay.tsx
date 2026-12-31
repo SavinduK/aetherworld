@@ -159,30 +159,50 @@ export function HudOverlay({
           </div>
 
           {(hud.heldLog || hud.heldToolName) && (
-            <div className="mt-0.5 flex items-center justify-between gap-2 rounded border border-[#f5d080]/30 bg-[#0b1318]/90 px-2.5 py-1 text-[11px]">
-              <span className="truncate font-semibold text-[#ffe4a0]">
-                {hud.heldLog ? 'Wood Log' : hud.heldToolName}
-              </span>
-              {hud.heldLog ? (
-                <span className="shrink-0 rounded border border-[#f5d080]/40 bg-[#f5c768]/15 px-1 text-[9px] font-bold text-[#ffe29e]">
-                  G Drop
+            <div className="mt-0.5 flex flex-col gap-1 rounded border border-[#f5d080]/30 bg-[#0b1318]/90 px-2.5 py-1 text-[11px]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate font-semibold text-[#ffe4a0]">
+                  {hud.heldLog ? 'Wood Log' : hud.heldToolName}
                 </span>
-              ) : hud.heldToolDurPct !== null ? (
-                <div className="h-1.5 w-12 shrink-0 overflow-hidden rounded-full bg-white/12">
-                  <div
-                    className="h-full transition-[width] duration-150"
-                    style={{
-                      width: `${Math.max(0, Math.min(100, hud.heldToolDurPct))}%`,
-                      backgroundColor:
-                        hud.heldToolDurPct > 55
-                          ? '#5fd368'
-                          : hud.heldToolDurPct > 25
-                            ? '#f0b649'
-                            : '#e4575d',
-                    }}
-                  />
+                {hud.heldLog ? (
+                  <span className="shrink-0 rounded border border-[#f5d080]/40 bg-[#f5c768]/15 px-1 text-[9px] font-bold text-[#ffe29e]">
+                    G Drop
+                  </span>
+                ) : hud.heldToolDurPct !== null ? (
+                  <div className="h-1.5 w-12 shrink-0 overflow-hidden rounded-full bg-white/12">
+                    <div
+                      className="h-full transition-[width] duration-150"
+                      style={{
+                        width: `${Math.max(0, Math.min(100, hud.heldToolDurPct))}%`,
+                        backgroundColor:
+                          hud.heldToolDurPct > 55
+                            ? '#5fd368'
+                            : hud.heldToolDurPct > 25
+                              ? '#f0b649'
+                              : '#e4575d',
+                      }}
+                    />
+                  </div>
+                ) : null}
+              </div>
+              {hud.holdingStaff && hud.activeSpellName && (
+                <div className="flex items-center justify-between text-[10px] text-[#cfc6ff]">
+                  <span className="truncate">{hud.activeSpellName}</span>
+                  <span className="rounded bg-[#262049] px-1 text-[9px] font-bold text-[#d8d1ff]">
+                    {(hud.activeSpellSlot ?? 0) + 1}
+                  </span>
                 </div>
-              ) : null}
+              )}
+            </div>
+          )}
+
+          {hud.crouching && (
+            <div
+              className="pointer-events-none flex w-fit items-center gap-1.5 rounded border border-[#7be3f5]/35 bg-[#0b1720]/88 px-2 py-0.5 text-[10px] font-semibold tracking-wider text-[#aeefff] uppercase"
+              aria-label="Crouching"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-[#7be3f5]" aria-hidden="true" />
+              <span>Stealth</span>
             </div>
           )}
 

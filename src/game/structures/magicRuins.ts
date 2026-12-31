@@ -35,10 +35,10 @@ export const STAIR_TOTAL_RUN = STAIR_STEP_COUNT * STAIR_STEP_RUN; // 8.96 m
 export const STAIR_TOTAL_DROP = STAIR_STEP_COUNT * STAIR_STEP_RISE; // 6.40 m
 export const STAIR_END_LZ = STAIR_OPEN_Z_NEAR - STAIR_TOTAL_RUN; // -7.58 m
 export const CHAMBER_FLOOR_DROP = 15.0; // 15 m below platformY so ceiling stays fully buried underground
-export const CHAMBER_RADIUS = 9.2;
-export const CHAMBER_WALK_RADIUS = 7.95;
-export const CHAMBER_HEIGHT = 5.35;
-export const CHAMBER_CENTER_LZ = STAIR_END_LZ - CHAMBER_RADIUS + 0.65; // -16.13 m (same horizontal layout)
+export const CHAMBER_RADIUS = 13.2;
+export const CHAMBER_WALK_RADIUS = 11.8;
+export const CHAMBER_HEIGHT = 6.4;
+export const CHAMBER_CENTER_LZ = STAIR_END_LZ - CHAMBER_RADIUS + 0.65; // -20.13 m
 
 /** Transform world (gx, gz) offset from ruin center into ruin-local (lx, lz). */
 export function worldDeltaToRuinLocal(

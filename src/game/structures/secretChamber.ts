@@ -28,7 +28,7 @@ import {
   StoneTextureSet,
 } from './runeTextures';
 
-export type ChamberInteractKind = 'enter' | 'exit' | 'bed' | 'crystal' | 'chest' | 'crafting';
+export type ChamberInteractKind = 'enter' | 'exit' | 'bed' | 'crystal' | 'chest' | 'crafting' | 'spellcraft';
 
 export interface ChamberInteractTarget {
   ruinId: number;
@@ -80,16 +80,20 @@ interface LoadedChamber {
 }
 
 // Local chamber furniture coordinates (relative to ruin origin; chamber centered at (0, -CHAMBER_FLOOR_DROP, CHAMBER_CENTER_LZ))
-const BED_LX = -5.25;
-const BED_LZ = CHAMBER_CENTER_LZ + 1.05;
+const BED_LX = -7.8;
+const BED_LZ = CHAMBER_CENTER_LZ + 1.55;
 const BED_ROT_Y = Math.PI * 0.34;
-const CHEST_LX = 5.25;
-const CHEST_LZ = CHAMBER_CENTER_LZ + 1.05;
+const CHEST_LX = 7.8;
+const CHEST_LZ = CHAMBER_CENTER_LZ + 1.55;
 const CHEST_ROT_Y = -Math.PI * 0.34;
 // Crafting station sits right next to the chest along the right chamber arc
-const CRAFT_LX = 4.65;
-const CRAFT_LZ = CHAMBER_CENTER_LZ - 1.55;
+const CRAFT_LX = 6.8;
+const CRAFT_LZ = CHAMBER_CENTER_LZ - 2.6;
 const CRAFT_ROT_Y = -Math.PI * 0.68;
+// Spell crafting station sits opposite the workbench along the left chamber arc
+const SPELL_CRAFT_LX = -6.8;
+const SPELL_CRAFT_LZ = CHAMBER_CENTER_LZ - 2.6;
+const SPELL_CRAFT_ROT_Y = Math.PI * 0.68;
 const CRYSTAL_CAIRN_RADIUS = 1.98;
 
 const FLOOR_TILE_HEIGHT = 0.09;
@@ -538,12 +542,13 @@ export class SecretChamberSystem {
     this.contactShadowGeo = new THREE.PlaneGeometry(1, 1);
     this.contactShadowGeo.rotateX(-Math.PI / 2);
 
-    // 4 smooth bevelled concentric stone tile rings with clean mortar gaps
+    // 5 smooth bevelled concentric stone tile rings spanning the enlarged chamber
     const ringDefs = [
-      { innerR: 1.98, outerR: 3.68, count: 16, gap: 0.024 },
-      { innerR: 3.76, outerR: 5.52, count: 22, gap: 0.020 },
-      { innerR: 5.60, outerR: 7.42, count: 26, gap: 0.017 },
-      { innerR: 7.50, outerR: CHAMBER_RADIUS + 0.15, count: 30, gap: 0.015 },
+      { innerR: 1.98, outerR: 4.10, count: 16, gap: 0.022 },
+      { innerR: 4.18, outerR: 6.32, count: 22, gap: 0.018 },
+      { innerR: 6.40, outerR: 8.58, count: 28, gap: 0.016 },
+      { innerR: 8.66, outerR: 10.92, count: 34, gap: 0.014 },
+      { innerR: 11.00, outerR: CHAMBER_RADIUS + 0.15, count: 40, gap: 0.012 },
     ];
     this.floorRingSpecs = ringDefs.map((rd) => {
       const arc = (Math.PI * 2) / rd.count - rd.gap;
@@ -869,12 +874,12 @@ export class SecretChamberSystem {
     shellMesh.position.y = CHAMBER_HEIGHT * 0.5;
     chamberGroup.add(shellMesh);
 
-    // Collect stacked bevelled wall masonry courses (6 courses staggered)
-    const wallRows = 6;
+    // Collect stacked bevelled wall masonry courses (7 courses staggered for taller ceiling)
+    const wallRows = 7;
     const rowH = CHAMBER_HEIGHT / wallRows;
     const wallTransforms: Array<{ mat: THREE.Matrix4; shade: number; warm: number }> = [];
     for (let r = 0; r < wallRows; r++) {
-      const blocksInRow = 34;
+      const blocksInRow = 46;
       const stagger = (r % 2) * (Math.PI / blocksInRow);
       for (let i = 0; i < blocksInRow; i++) {
         const a = (i / blocksInRow) * Math.PI * 2 + stagger;
@@ -1200,12 +1205,13 @@ export class SecretChamberSystem {
     keystoneRing.position.y = domeSampleY(innerRingR) - 0.12;
     chamberGroup.add(keystoneRing);
 
-    // 3 concentric rings of bevelled stone ceiling slabs nestled between the arch ribs
+    // 4 concentric rings of bevelled stone ceiling slabs nestled between the arch ribs
     const ceilSlabMatrices: Array<{ mat: THREE.Matrix4; shade: number }> = [];
     const slabRings = [
-      { r: 7.45, count: 22, sx: 1.05, sz: 1.12 },
-      { r: 5.35, count: 16, sx: 1.02, sz: 1.15 },
-      { r: 3.32, count: 10, sx: 1.0, sz: 1.18 },
+      { r: CHAMBER_RADIUS * 0.84, count: 28, sx: 1.12, sz: 1.16 },
+      { r: CHAMBER_RADIUS * 0.64, count: 22, sx: 1.08, sz: 1.16 },
+      { r: CHAMBER_RADIUS * 0.45, count: 16, sx: 1.04, sz: 1.18 },
+      { r: CHAMBER_RADIUS * 0.27, count: 10, sx: 1.0, sz: 1.2 },
     ];
     for (const sr of slabRings) {
       for (let i = 0; i < sr.count; i++) {
@@ -1717,6 +1723,93 @@ export class SecretChamberSystem {
     craftOrb.position.set(0.68, 1.16, 0.32);
     craftGroup.add(craftOrb);
 
+    // -------------------------------------------------------------------------
+    // 11. Arcane Spell Crafting Station (Opposite the Workbench)
+    // -------------------------------------------------------------------------
+    const spellGroup = new THREE.Group();
+    spellGroup.position.set(SPELL_CRAFT_LX, 0, SPELL_CRAFT_LZ - CHAMBER_CENTER_LZ);
+    spellGroup.rotation.y = SPELL_CRAFT_ROT_Y;
+    chamberGroup.add(spellGroup);
+
+    const spellPlinthGeo = new THREE.CylinderGeometry(1.08, 1.24, 0.22, 8);
+    const spellPedestalGeo = new THREE.CylinderGeometry(0.42, 0.62, 0.88, 8);
+    const spellTopGeo = createBevelledBlockGeo(1.42, 0.14, 0.96, 0.03);
+    const spellBookGeo = new THREE.BoxGeometry(0.56, 0.09, 0.42);
+    const spellRingGeo = new THREE.TorusGeometry(0.46, 0.028, 8, 28);
+    const spellCrystalGeo = new THREE.OctahedronGeometry(0.22, 0);
+    localGeos.push(
+      spellPlinthGeo,
+      spellPedestalGeo,
+      spellTopGeo,
+      spellBookGeo,
+      spellRingGeo,
+      spellCrystalGeo,
+    );
+
+    const spellCrystalMat = new THREE.MeshStandardMaterial({
+      color: '#a99cff',
+      emissive: '#7a63ff',
+      emissiveIntensity: 2.1,
+      roughness: 0.18,
+      metalness: 0.15,
+    });
+    const spellRingMat = new THREE.MeshStandardMaterial({
+      color: '#f2ca74',
+      emissive: '#b58cff',
+      emissiveIntensity: 0.65,
+      roughness: 0.25,
+      metalness: 0.82,
+    });
+    const spellTomeMat = new THREE.MeshStandardMaterial({
+      color: '#342654',
+      emissive: '#1e1538',
+      emissiveIntensity: 0.45,
+      roughness: 0.72,
+    });
+    localMats.push(spellCrystalMat, spellRingMat, spellTomeMat);
+
+    const spellPlinth = new THREE.Mesh(spellPlinthGeo, this.blockStoneMat);
+    spellPlinth.position.y = 0.11;
+    spellGroup.add(spellPlinth);
+    this.addContactShadow(spellGroup, 0, 0, 2.55, 2.55, 0.012);
+
+    const spellPedestal = new THREE.Mesh(spellPedestalGeo, this.blockStoneMat);
+    spellPedestal.position.y = 0.62;
+    spellGroup.add(spellPedestal);
+
+    const spellTop = new THREE.Mesh(spellTopGeo, this.rockStoneMat);
+    spellTop.position.set(0, 1.08, 0);
+    spellTop.rotation.x = 0.12;
+    spellGroup.add(spellTop);
+
+    const spellTome = new THREE.Mesh(spellBookGeo, spellTomeMat);
+    spellTome.position.set(0, 1.19, 0.05);
+    spellTome.rotation.x = 0.12;
+    spellGroup.add(spellTome);
+
+    const spellRing = new THREE.Mesh(spellRingGeo, spellRingMat);
+    spellRing.position.set(0, 1.56, -0.04);
+    spellRing.rotation.x = Math.PI * 0.18;
+    spellGroup.add(spellRing);
+
+    const spellCrystal = new THREE.Mesh(spellCrystalGeo, spellCrystalMat);
+    spellCrystal.scale.set(0.75, 1.35, 0.75);
+    spellCrystal.position.set(0, 1.62, -0.04);
+    spellGroup.add(spellCrystal);
+
+    // 4 floating rune shards orbiting the lectern rim
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI * 2 + Math.PI * 0.25;
+      const orb = new THREE.Mesh(runeOrbGeo, spellCrystalMat);
+      orb.position.set(Math.cos(a) * 0.66, 1.24, Math.sin(a) * 0.44);
+      orb.scale.setScalar(0.72);
+      spellGroup.add(orb);
+    }
+
+    const spellLight = new THREE.PointLight('#8d7dff', 2.4, 9.5, 1.8);
+    spellLight.position.set(0, 1.85, 0.2);
+    spellGroup.add(spellLight);
+
     this.scene.add(group);
     return {
       ruin,
@@ -1755,13 +1848,14 @@ export class SecretChamberSystem {
       if (feetY > floorY + CHAMBER_HEIGHT) continue;
       const dxR = gx - ch.ruin.x;
       const dzR = gz - ch.ruin.z;
-      if (dxR * dxR + dzR * dzR > 32 * 32) continue;
+      if (dxR * dxR + dzR * dzR > 42 * 42) continue;
 
       const items: Array<[number, number, number]> = [
         [0, CHAMBER_CENTER_LZ, CRYSTAL_CAIRN_RADIUS],
         [BED_LX, BED_LZ, 1.38],
         [CHEST_LX, CHEST_LZ, 1.05],
         [CRAFT_LX, CRAFT_LZ, 0.98],
+        [SPELL_CRAFT_LX, SPELL_CRAFT_LZ, 1.12],
       ];
       for (const [lx, lz, rad] of items) {
         const [wdx, wdz] = ruinLocalToWorldDelta(lx, lz, ch.ruin.rotationY);
@@ -1798,7 +1892,7 @@ export class SecretChamberSystem {
       const r = ch.ruin;
       const dx = gx - r.x;
       const dz = gz - r.z;
-      if (dx * dx + dz * dz > 34 * 34) continue;
+      if (dx * dx + dz * dz > 42 * 42) continue;
 
       const floorY = r.platformY - CHAMBER_FLOOR_DROP;
       if (feetY > floorY + 3.8 || feetY < floorY - 2.0) continue;
@@ -1871,6 +1965,7 @@ export class SecretChamberSystem {
         { kind: 'bed', lx: BED_LX, lz: BED_LZ, label: 'Sleep', reach: 3.15 },
         { kind: 'crystal', lx: 0, lz: CHAMBER_CENTER_LZ, label: 'Skills', reach: 3.55 },
         { kind: 'crafting', lx: CRAFT_LX, lz: CRAFT_LZ, label: 'Craft', reach: 3.05 },
+        { kind: 'spellcraft', lx: SPELL_CRAFT_LX, lz: SPELL_CRAFT_LZ, label: 'Spell Craft', reach: 3.15 },
         { kind: 'exit', lx: 0, lz: exitLZ, label: 'Exit', reach: 3.0 },
       ];
       if (!ch.chestOpened) {

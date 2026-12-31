@@ -1,68 +1,72 @@
+import { Gamepad2, Play } from 'lucide-react';
+
 interface TitleOverlayProps {
-  onStart: () => void;
+  onPlay: () => void;
+  onControls: () => void;
 }
 
-export function TitleOverlay({ onStart }: TitleOverlayProps) {
+export function TitleOverlay({ onPlay, onControls }: TitleOverlayProps) {
   return (
-    <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-8 md:p-14">
-      {/* Subtle scrim so crisp ivory title pops warmly over sunlit sky */}
+    <div className="pointer-events-none fixed inset-0 z-20 flex flex-col items-center justify-center p-6 md:p-12">
+      {/* Atmospheric vignette framing the live sunlit 3D world */}
       <div
         className="pointer-events-none fixed inset-0 -z-10"
         style={{
           background:
-            'radial-gradient(ellipse 68% 54% at 24% 38%, rgba(14, 24, 34, 0.36) 0%, rgba(14, 24, 34, 0) 72%), linear-gradient(to top, rgba(12, 20, 28, 0.36) 0%, rgba(12, 20, 28, 0) 24%)',
+            'radial-gradient(ellipse 64% 58% at 50% 48%, rgba(10, 18, 28, 0.56) 0%, rgba(10, 18, 28, 0.24) 55%, rgba(8, 14, 22, 0.54) 100%)',
         }}
       />
 
-      <div className="pointer-events-auto mt-10 max-w-xl md:mt-20">
-        <div className="mb-4 flex items-center gap-3">
-          <svg
-            width="46"
-            height="46"
-            viewBox="0 0 48 48"
-            fill="none"
-            aria-hidden="true"
-            className="shrink-0 drop-shadow-[0_2px_10px_rgba(10,20,30,0.4)]"
-          >
-            <circle cx="24" cy="24" r="21" stroke="#f5d080" strokeWidth="1.6" strokeOpacity="0.9" />
-            <path d="M26 9L17 25H24L22 39L32 22H25L26 9Z" fill="#7be2ff" fillOpacity="0.95" />
-            <path d="M26 9L17 25H24L22 39L32 22H25L26 9Z" stroke="#fff7e2" strokeWidth="1" strokeLinejoin="round" />
-          </svg>
+      <div className="pointer-events-auto flex w-full max-w-md flex-col items-center text-center">
+        {/* Arcane Rune Emblem */}
+        <div className="mb-5 flex items-center justify-center">
+          <div className="relative flex h-20 w-20 items-center justify-center rounded-full border border-[#f5d080]/55 bg-[#0f1824]/65 shadow-[0_0_40px_rgba(74,210,255,0.22),0_12px_32px_rgba(6,12,18,0.5)] backdrop-blur-[2px]">
+            <svg width="52" height="52" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+              <circle cx="24" cy="24" r="20" stroke="#f5d080" strokeWidth="1.4" strokeOpacity="0.85" strokeDasharray="4 3" />
+              <circle cx="24" cy="24" r="15.5" stroke="#7be2ff" strokeWidth="1" strokeOpacity="0.4" />
+              <path d="M26 9L17 25H24L22 39L32 22H25L26 9Z" fill="#7be2ff" fillOpacity="0.95" />
+              <path d="M26 9L17 25H24L22 39L32 22H25L26 9Z" stroke="#fff7e2" strokeWidth="1" strokeLinejoin="round" />
+            </svg>
+          </div>
         </div>
 
+        {/* Title & Divider */}
         <h1
-          className="text-5xl font-bold tracking-tight text-[#fffaf0] md:text-7xl"
+          className="text-5xl font-bold tracking-tight text-[#fffaf0] sm:text-6xl md:text-7xl"
           style={{
             fontFamily: 'var(--font-display)',
-            textShadow: '0 4px 26px rgba(12, 24, 36, 0.45)',
-            textWrap: 'balance',
+            textShadow: '0 6px 32px rgba(8, 16, 26, 0.72)',
           }}
         >
           Aetherworld
         </h1>
 
-        <div className="mt-8">
+        <div className="mt-3 flex items-center gap-3 text-xs font-semibold tracking-[0.26em] text-[#ffe29e]/90 uppercase">
+          <span className="h-px w-8 bg-gradient-to-r from-transparent to-[#f5d080]/75" aria-hidden="true" />
+          <span>Explore · Survive · Craft</span>
+          <span className="h-px w-8 bg-gradient-to-l from-transparent to-[#f5d080]/75" aria-hidden="true" />
+        </div>
+
+        {/* Main Menu Buttons */}
+        <div className="mt-10 flex w-full max-w-[260px] flex-col gap-3">
           <button
             type="button"
-            onClick={onStart}
-            className="whitespace-nowrap shrink-0 cursor-pointer rounded-md bg-[#f5c768] px-9 py-3.5 text-base font-semibold text-[#1a262c] shadow-[0_8px_24px_rgba(12,22,30,0.34)] transition-transform duration-150 ease-out hover:bg-[#fad588] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+            onClick={onPlay}
+            className="flex w-full cursor-pointer items-center justify-center gap-2.5 rounded-lg border border-[#ffe49e]/75 bg-[#f5c768] px-7 py-3.5 text-base font-bold tracking-wide text-[#18222a] shadow-[0_10px_28px_rgba(8,14,22,0.45),0_0_24px_rgba(245,199,104,0.28)] transition-all duration-150 hover:scale-[1.02] hover:bg-[#fad588] active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
           >
-            Play
+            <Play className="h-4.5 w-4.5 fill-current" aria-hidden="true" />
+            <span>Play</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onControls}
+            className="flex w-full cursor-pointer items-center justify-center gap-2.5 rounded-lg border border-[#f5d080]/38 bg-[#121d2b]/82 px-7 py-3 text-sm font-semibold tracking-wide text-[#f2f4f6] shadow-[0_8px_22px_rgba(8,14,22,0.38)] backdrop-blur-[2px] transition-all duration-150 hover:scale-[1.02] hover:border-[#f5d080]/65 hover:bg-[#1a293c]/92 active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+          >
+            <Gamepad2 className="h-4.5 w-4.5 text-[#ffd978]" aria-hidden="true" />
+            <span>Controls</span>
           </button>
         </div>
-      </div>
-
-      <div
-        className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px] font-medium text-[#f2f7f9]/90"
-        style={{ textShadow: '0 1px 6px rgba(10, 18, 26, 0.65)' }}
-      >
-        <span>WASD Move</span>
-        <span aria-hidden="true" className="opacity-55">·</span>
-        <span>Shift Sprint</span>
-        <span aria-hidden="true" className="opacity-55">·</span>
-        <span>Right Click Cast</span>
-        <span aria-hidden="true" className="opacity-55">·</span>
-        <span>Space Jump</span>
       </div>
     </div>
   );

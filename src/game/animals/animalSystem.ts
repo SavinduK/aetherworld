@@ -23,6 +23,8 @@ type AnimalState =
   | 'idle'
   | 'wander'
   | 'graze'
+  | 'eat_fruit'
+  | 'browse_bush'
   | 'dig'
   | 'sniff'
   | 'sleep'
@@ -55,8 +57,19 @@ export interface AnimalSystemCallbacks {
   onBearRoar: () => void;
   onStagRoots: () => void;
   onIceShardLaunch: () => void;
-  onAnimalDefeated: (species: AnimalSpeciesId, xpReward: number) => void;
+  onAnimalDefeated: (
+    species: AnimalSpeciesId,
+    xpReward: number,
+    x: number,
+    y: number,
+    z: number,
+    isMale: boolean,
+  ) => void;
   onEnemyParalysed?: () => void;
+  onFindFoodFruit?: (x: number, z: number, radius: number) => { id: number; x: number; y: number; z: number } | null;
+  onEatFruit?: (fruitId: number) => boolean;
+  onFindBush?: (x: number, z: number, radius: number) => { id: number; x: number; y: number; z: number } | null;
+  onBrowseBush?: (plantId: number) => boolean;
 }
 
 interface AnimalInstance {
@@ -103,6 +116,20 @@ interface AnimalInstance {
   trailAccum: number;
   attackDidHit: boolean;
   howlCooldown: number;
+
+  // Individual survival, foraging & territory state
+  hunger: number; // 0..100
+  threatX: number;
+  threatZ: number;
+  hasThreat: boolean;
+  foodTargetId: number;
+  foodTargetKind: 'none' | 'fruit' | 'bush';
+  foodSearchCooldown: number;
+  targetEntityId: number; // prey or rival predator entityId
+  territoryOwnerId: number; // pack groupId for wolves; own entityId for solo polar bears
+  territoryX: number;
+  territoryZ: number;
+  territoryRadius: number;
 }
 
 interface IceShardProjectile {
@@ -492,6 +519,8 @@ export class AnimalSystem {
     cellKey: string,
     slotAngleOffset: number,
     rng: () => number,
+    territoryCenterX?: number,
+    territoryCenterZ?: number,
   ): AnimalInstance | null {
     if (this.animals.size >= MAX_ACTIVE_ANIMALS) return null;
     const sample = sampleTerrainFull(x, z, this.seedHash);
@@ -625,6 +654,18 @@ export class AnimalSystem {
       trailAccum: 0.1 + rng() * 0.2,
       attackDidHit: false,
       howlCooldown: 4 + rng() * 14,
+      hunger: 66 + rng() * 28,
+      threatX: x,
+      threatZ: z,
+      hasThreat: false,
+      foodTargetId: -1,
+      foodTargetKind: 'none',
+      foodSearchCooldown: 0.6 + rng() * 2.0,
+      targetEntityId: -1,
+      territoryOwnerId: species === 'wolf' ? groupId : entityId,
+      territoryX: territoryCenterX ?? x,
+      territoryZ: territoryCenterZ ?? z,
+      territoryRadius: species === 'wolf' ? 24 : species === 'polar_bear' ? 28 : 0,
     };
 
     this.animals.set(entityId, inst);
@@ -637,7 +678,7 @@ export class AnimalSystem {
     a.rig.hpBarGroup.visible = false;
     this.callbacks.onUnregisterTarget(a.entityId);
     const spec = ANIMAL_SPECS[a.species];
-    this.callbacks.onAnimalDefeated(a.species, spec.xpReward);
+    this.callbacks.onAnimalDefeated(a.species, spec.xpReward, a.x, a.y, a.z, a.isMale);
     this.spawnBurst(
       a.x,
       a.y + spec.shoulderHeight * 0.6,
@@ -649,14 +690,136 @@ export class AnimalSystem {
     );
   }
 
-  private alarmGroup(groupId: number, _threatX: number, _threatZ: number): void {
+  private alarmGroup(groupId: number, threatX: number, threatZ: number): void {
     for (const a of this.animals.values()) {
       if (a.groupId !== groupId || a.state === 'dead') continue;
       if (a.species === 'deer') {
         a.state = 'flee';
         a.stateTimer = 0;
         a.alarmTimer = 6.5;
+        a.threatX = threatX;
+        a.threatZ = threatZ;
+        a.hasThreat = true;
+        a.foodTargetKind = 'none';
+        a.foodTargetId = -1;
       }
+    }
+  }
+
+  private findNearestPredator(x: number, z: number, radius: number): AnimalInstance | null {
+    const rSq = radius * radius;
+    let best: AnimalInstance | null = null;
+    let bestDSq = rSq;
+    for (const other of this.animals.values()) {
+      if (other.state === 'dead') continue;
+      if (ANIMAL_SPECS[other.species].role !== 'predator') continue;
+      const dx = other.x - x;
+      const dz = other.z - z;
+      const dSq = dx * dx + dz * dz;
+      if (dSq < bestDSq) {
+        bestDSq = dSq;
+        best = other;
+      }
+    }
+    return best;
+  }
+
+  private findNearestRivalPredator(a: AnimalInstance, radius: number): AnimalInstance | null {
+    const rSq = radius * radius;
+    let best: AnimalInstance | null = null;
+    let bestDSq = rSq;
+    for (const other of this.animals.values()) {
+      if (other.state === 'dead' || other.entityId === a.entityId) continue;
+      if (ANIMAL_SPECS[other.species].role !== 'predator') continue;
+      if (other.territoryOwnerId === a.territoryOwnerId) continue;
+      const dx = other.x - a.x;
+      const dz = other.z - a.z;
+      const dSq = dx * dx + dz * dz;
+      if (dSq < bestDSq) {
+        bestDSq = dSq;
+        best = other;
+      }
+    }
+    return best;
+  }
+
+  private isInsideRivalTerritory(a: AnimalInstance, px: number, pz: number): { x: number; z: number; radius: number } | null {
+    for (const other of this.animals.values()) {
+      if (other.state === 'dead' || other.territoryRadius <= 0) continue;
+      if (other.territoryOwnerId === a.territoryOwnerId) continue;
+      if (ANIMAL_SPECS[other.species].role !== 'predator') continue;
+      const dx = px - other.territoryX;
+      const dz = pz - other.territoryZ;
+      if (dx * dx + dz * dz < other.territoryRadius * other.territoryRadius) {
+        return { x: other.territoryX, z: other.territoryZ, radius: other.territoryRadius };
+      }
+    }
+    return null;
+  }
+
+  private findNearestHuntablePrey(a: AnimalInstance, radius: number, allowTrespass: boolean): AnimalInstance | null {
+    const rSq = radius * radius;
+    let best: AnimalInstance | null = null;
+    let bestDSq = rSq;
+    for (const other of this.animals.values()) {
+      if (other.state === 'dead') continue;
+      if (ANIMAL_SPECS[other.species].role !== 'prey') continue;
+      const dx = other.x - a.x;
+      const dz = other.z - a.z;
+      const dSq = dx * dx + dz * dz;
+      if (dSq >= bestDSq) continue;
+      if (!allowTrespass && this.isInsideRivalTerritory(a, other.x, other.z)) continue;
+      bestDSq = dSq;
+      best = other;
+    }
+    return best;
+  }
+
+  private feedPredator(killer: AnimalInstance, amount: number): void {
+    killer.hunger = Math.min(100, killer.hunger + amount);
+    if (killer.species === 'wolf') {
+      // Nearby wolf packmates share the meal
+      for (const mate of this.animals.values()) {
+        if (mate.state === 'dead' || mate.entityId === killer.entityId) continue;
+        if (mate.groupId === killer.groupId && Math.hypot(mate.x - killer.x, mate.z - killer.z) < 11) {
+          mate.hunger = Math.min(100, mate.hunger + Math.round(amount * 0.45));
+        }
+      }
+    }
+  }
+
+  private dealPredatorDamageToAnimal(
+    attacker: AnimalInstance,
+    victim: AnimalInstance,
+    amount: number,
+    distToPlayer: number,
+  ): void {
+    if (victim.state === 'dead') return;
+    const dx = victim.x - attacker.x;
+    const dz = victim.z - attacker.z;
+    const dLen = Math.hypot(dx, dz) || 1;
+    const victimRole = ANIMAL_SPECS[victim.species].role;
+    const prevHp = victim.damageable.health;
+    victim.damageable.takeDamage({
+      amount,
+      kind: 'energy_orb',
+      hitX: victim.x,
+      hitY: victim.y + ANIMAL_SPECS[victim.species].shoulderHeight * 0.6,
+      hitZ: victim.z,
+      dirX: dx / dLen,
+      dirY: 0,
+      dirZ: dz / dLen,
+      sourceId: attacker.entityId,
+    });
+    if (distToPlayer < 34) {
+      this.callbacks.onAnimalBite();
+    }
+    if (victim.damageable.health <= 0 && prevHp > 0) {
+      const meal = victim.species === 'deer' ? 38 : victim.species === 'arctic_hare' ? 22 : victimRole === 'predator' ? 30 : 20;
+      this.feedPredator(attacker, meal);
+      attacker.targetEntityId = -1;
+    } else if (victimRole === 'predator') {
+      victim.targetEntityId = attacker.entityId;
     }
   }
 
@@ -748,12 +911,12 @@ export class AnimalSystem {
       const wz = playerGZ + Math.sin(baseAng + 0.55) * 44;
       const wGroup = this.nextGroupId++;
       for (let i = 0; i < 2; i++) {
-        this.spawnAnimal('wolf', wx + (i - 0.5) * 3.4, wz + (rng() - 0.5) * 2.5, wGroup, 'starter_wolf', i * Math.PI, rng);
+        this.spawnAnimal('wolf', wx + (i - 0.5) * 3.4, wz + (rng() - 0.5) * 2.5, wGroup, 'starter_wolf', i * Math.PI, rng, wx, wz);
       }
 
       const sx = playerGX + Math.cos(baseAng - 0.6) * 46;
       const sz = playerGZ + Math.sin(baseAng - 0.6) * 46;
-      this.spawnAnimal('moss_stag', sx, sz, this.nextGroupId++, 'starter_stag', 0, rng);
+      this.spawnAnimal('moss_stag', sx, sz, this.nextGroupId++, 'starter_stag', 0, rng, sx, sz);
     }
   }
 
@@ -863,6 +1026,8 @@ export class AnimalSystem {
           key,
           (i / Math.max(1, count)) * Math.PI * 2,
           rng,
+          wx,
+          wz,
         );
       }
     }
@@ -894,6 +1059,7 @@ export class AnimalSystem {
     combatActive: boolean,
     isNight: boolean,
     getActiveFires?: (out: FireHazard[]) => number,
+    playerCrouching = false,
   ): void {
     this.lastOriginX = originX;
     this.lastOriginZ = originZ;
@@ -979,6 +1145,13 @@ export class AnimalSystem {
       if (a.specialCooldown > 0) a.specialCooldown = Math.max(0, a.specialCooldown - actionDt);
       if (a.alarmTimer > 0) a.alarmTimer = Math.max(0, a.alarmTimer - dt);
       if (a.howlCooldown > 0) a.howlCooldown = Math.max(0, a.howlCooldown - dt);
+      if (a.foodSearchCooldown > 0) a.foodSearchCooldown = Math.max(0, a.foodSearchCooldown - dt);
+
+      // Individual hunger drain (faster when running/chasing/fleeing; magical beings drain slowly)
+      const baseDrain =
+        spec.role === 'magical' ? 0.12 : spec.role === 'predator' ? 0.42 : 0.48;
+      const activeFactor = a.moveSpeed > spec.walkSpeed * 1.4 ? 1.55 : a.state === 'sleep' ? 0.35 : 1.0;
+      a.hunger = Math.max(0, a.hunger - baseDrain * activeFactor * dt);
 
       // Show HP bar only when injured or actively provoked
       const showHp = a.damageable.health < a.damageable.maxHealth || (a.provoked && distToPlayer < 28);
@@ -1007,7 +1180,7 @@ export class AnimalSystem {
       // Run species AI state machine
       this.stepAnimalAI(
         a, spec, actionDt, dt, elapsed,
-        playerGX, playerGY, playerGZ, distToPlayer, playerSprinting,
+        playerGX, playerGY, playerGZ, distToPlayer, playerSprinting, playerCrouching,
         combatActive, isNight,
         nearFireDist, nearFireX, nearFireZ,
       );
@@ -1016,8 +1189,20 @@ export class AnimalSystem {
       if (a.moveSpeed > 0.05) {
         const vx = Math.sin(a.yaw) * a.moveSpeed * speedMult;
         const vz = Math.cos(a.yaw) * a.moveSpeed * speedMult;
-        const nx = a.x + vx * dt;
-        const nz = a.z + vz * dt;
+        let nx = a.x + vx * dt;
+        let nz = a.z + vz * dt;
+        // Predators avoid crossing into another predator's territory unless very hungry (< 30)
+        if (spec.role === 'predator' && a.hunger >= 30 && a.state !== 'flee') {
+          const rivalTerr = this.isInsideRivalTerritory(a, nx, nz);
+          if (rivalTerr && !this.isInsideRivalTerritory(a, a.x, a.z)) {
+            const awayX = a.territoryX - a.x;
+            const awayZ = a.territoryZ - a.z;
+            const desired = Math.atan2(awayX, awayZ);
+            a.yaw += angleDiff(desired, a.yaw) * (1 - Math.exp(-6 * dt));
+            nx = a.x + Math.sin(a.yaw) * a.moveSpeed * 0.4 * dt;
+            nz = a.z + Math.cos(a.yaw) * a.moveSpeed * 0.4 * dt;
+          }
+        }
         const ns = sampleTerrainFull(nx, nz, this.seedHash);
         const canCross =
           a.species === 'ice_wisp' ||
@@ -1087,6 +1272,7 @@ export class AnimalSystem {
     playerGZ: number,
     distToPlayer: number,
     playerSprinting: boolean,
+    playerCrouching: boolean,
     combatActive: boolean,
     isNight: boolean,
     nearFireDist: number,
@@ -1097,34 +1283,45 @@ export class AnimalSystem {
     const dxP = playerGX - a.x;
     const dzP = playerGZ - a.z;
 
-    // ─── 1. DEER (herds, grazes raising head, zigzag flee tails up, sleeps at night) ───
+    // ─── 1. DEER (herds, eats fruits & bushes when hungry, flees predators & player in zigzags, sleeps at night) ───
     if (a.species === 'deer') {
-      const alarmDist = playerSprinting ? 14.5 : 9.0;
-      if (combatActive && distToPlayer < alarmDist && a.state !== 'flee') {
-        this.alarmGroup(a.groupId, playerGX, playerGZ);
+      const nearPred = this.findNearestPredator(a.x, a.z, 19);
+      if (nearPred) {
+        const shouldAlarm =
+          a.state !== 'flee' || Math.hypot(nearPred.x - a.x, nearPred.z - a.z) < 12;
+        if (shouldAlarm) {
+          this.alarmGroup(a.groupId, nearPred.x, nearPred.z);
+        }
+      } else {
+        const alarmDist = playerSprinting ? 14.5 : playerCrouching ? 3.8 : 9.0;
+        if (combatActive && distToPlayer < alarmDist && a.state !== 'flee') {
+          this.alarmGroup(a.groupId, playerGX, playerGZ);
+        }
       }
 
       if (a.state === 'flee') {
         a.zigzagPhase += dt * 4.2;
-        const awayX = a.x - playerGX;
-        const awayZ = a.z - playerGZ;
+        const txThreat = nearPred ? nearPred.x : a.hasThreat ? a.threatX : playerGX;
+        const tzThreat = nearPred ? nearPred.z : a.hasThreat ? a.threatZ : playerGZ;
+        const awayX = a.x - txThreat;
+        const awayZ = a.z - tzThreat;
         const awayLen = Math.hypot(awayX, awayZ) || 1;
         const nx = awayX / awayLen;
         const nz = awayZ / awayLen;
         const zig = Math.sin(a.zigzagPhase) * 0.75 * a.zigzagSign;
-        const tx = a.x + (nx - nz * zig) * 10;
-        const tz = a.z + (nz + nx * zig) * 10;
-        this.steerToward(a, tx, tz, spec.fastSpeed, 6.5, dt);
-        if (a.alarmTimer <= 0 && distToPlayer > 24) {
+        this.steerToward(a, a.x + (nx - nz * zig) * 10, a.z + (nz + nx * zig) * 10, spec.fastSpeed, 6.5, dt);
+        if (a.alarmTimer <= 0 && !nearPred && distToPlayer > 24) {
           a.state = 'graze';
           a.stateTimer = 0;
+          a.hasThreat = false;
         }
         return;
       }
 
-      if (isNight) {
+      if (isNight && a.hunger >= 32) {
         a.state = 'sleep';
         a.moveSpeed = 0;
+        a.foodTargetKind = 'none';
         return;
       }
 
@@ -1132,6 +1329,69 @@ export class AnimalSystem {
         a.state = 'graze';
         a.stateTimer = 0;
       }
+
+      // Active eating state for fruit or bush
+      if (a.state === 'eat_fruit' || a.state === 'browse_bush') {
+        const dFood = Math.hypot(a.targetX - a.x, a.targetZ - a.z);
+        if (dFood > 1.35) {
+          this.steerToward(a, a.targetX, a.targetZ, spec.walkSpeed * 1.15, 4.0, dt);
+          if (a.stateTimer > 12) {
+            a.foodTargetKind = 'none';
+            a.foodTargetId = -1;
+            a.state = 'graze';
+            a.stateTimer = 0;
+          }
+          return;
+        }
+        a.moveSpeed = 0;
+        if (a.stateTimer > (a.state === 'eat_fruit' ? 0.85 : 1.2)) {
+          if (a.state === 'eat_fruit' && a.foodTargetId >= 0) {
+            if (this.callbacks.onEatFruit?.(a.foodTargetId)) {
+              a.hunger = Math.min(100, a.hunger + 28);
+              this.spawnBurst(a.targetX, a.y + 0.35, a.targetZ, 5, '#ffd46e', 1.8, 0.2);
+            }
+          } else if (a.state === 'browse_bush' && a.foodTargetId >= 0) {
+            if (this.callbacks.onBrowseBush?.(a.foodTargetId)) {
+              a.hunger = Math.min(100, a.hunger + 22);
+              this.spawnBurst(a.targetX, a.y + 0.55, a.targetZ, 6, '#76c959', 2.0, 0.24);
+            }
+          }
+          a.foodTargetKind = 'none';
+          a.foodTargetId = -1;
+          a.foodSearchCooldown = 4.0;
+          a.state = 'graze';
+          a.stateTimer = 0;
+        }
+        return;
+      }
+
+      // Seek fallen fruits first, then edible bushes when hungry
+      if (a.hunger < 68 && a.foodSearchCooldown <= 0) {
+        a.foodSearchCooldown = 2.6;
+        const fruit = this.callbacks.onFindFoodFruit?.(a.x, a.z, 22);
+        if (fruit) {
+          a.foodTargetKind = 'fruit';
+          a.foodTargetId = fruit.id;
+          a.targetX = fruit.x;
+          a.targetZ = fruit.z;
+          a.state = 'eat_fruit';
+          a.stateTimer = 0;
+          return;
+        }
+        if (a.hunger < 60) {
+          const bush = this.callbacks.onFindBush?.(a.x, a.z, 18);
+          if (bush) {
+            a.foodTargetKind = 'bush';
+            a.foodTargetId = bush.id;
+            a.targetX = bush.x;
+            a.targetZ = bush.z;
+            a.state = 'browse_bush';
+            a.stateTimer = 0;
+            return;
+          }
+        }
+      }
+
       if (a.state === 'graze' || a.state === 'idle') {
         a.moveSpeed = 0;
         if (a.stateTimer > 5.2 + (a.entityId % 3)) {
@@ -1149,7 +1409,7 @@ export class AnimalSystem {
       return;
     }
 
-    // ─── 2. WOLF (packs, stalks low, circles different sides, howls at night, flees fire/low HP) ───
+    // ─── 2. WOLF (packs, territories, hunts prey when hungry, fights close rival predators, flees fire/low HP) ───
     if (a.species === 'wolf') {
       const fleeFire = nearFireDist < 12.5;
       const fleeLowHp = a.damageable.health <= spec.maxHp * 0.30;
@@ -1167,10 +1427,56 @@ export class AnimalSystem {
         a.stateTimer = 0;
       }
 
+      const isVeryHungry = a.hunger < 30;
+
+      // Priority 1: Fight any rival predator close by (different pack or polar bear!)
+      const rival = this.findNearestRivalPredator(a, 12.5);
+      if (rival) {
+        a.targetEntityId = rival.entityId;
+        const distR = Math.hypot(rival.x - a.x, rival.z - a.z);
+        if (a.state === 'attack') {
+          this.steerToward(a, rival.x, rival.z, spec.fastSpeed * 1.05, 8.0, dt);
+          if (!a.attackDidHit && distR <= spec.attackRange + 0.8) {
+            a.attackDidHit = true;
+            this.dealPredatorDamageToAnimal(a, rival, spec.attackDamage, distToPlayer);
+          }
+          if (a.stateTimer > 0.62) {
+            a.state = 'circle';
+            a.stateTimer = 0;
+            a.cooldownTimer = 1.6 + (a.entityId % 3) * 0.4;
+            a.attackDidHit = false;
+          }
+          return;
+        }
+        if (a.state === 'circle') {
+          const desiredAng = a.slotAngleOffset + elapsed * 0.72;
+          this.steerToward(a, rival.x + Math.cos(desiredAng) * 4.8, rival.z + Math.sin(desiredAng) * 4.8, spec.walkSpeed * 2.0, 5.5, dt);
+          if (a.cooldownTimer <= 0 && a.stateTimer > 1.05) {
+            a.state = 'attack';
+            a.stateTimer = 0;
+            a.attackDidHit = false;
+          }
+          return;
+        }
+        this.steerToward(a, rival.x, rival.z, spec.fastSpeed * 0.85, 6.0, dt);
+        if (distR < 6.8) {
+          a.state = 'attack';
+          a.stateTimer = 0;
+          a.attackDidHit = false;
+        }
+        return;
+      }
+
       const inSpawnSafeZone = Math.hypot(playerGX - this.safeZoneX, playerGZ - this.safeZoneZ) < 13.5;
       const sameHeight = Math.abs(playerGY - 1.7 - a.y) < 4.2;
+      const wolfDetectDist = playerCrouching ? 6.5 : 18;
+      const playerEngaged =
+        combatActive &&
+        sameHeight &&
+        ((!inSpawnSafeZone && distToPlayer < wolfDetectDist) || a.provoked);
 
-      if (combatActive && sameHeight && ((!inSpawnSafeZone && distToPlayer < 18) || a.provoked)) {
+      // Priority 2: Engage player if provoked or close
+      if (playerEngaged) {
         if ((distToPlayer > 28 && !a.provoked) || (inSpawnSafeZone && !a.provoked)) {
           a.state = 'wander';
         } else if (a.state === 'attack') {
@@ -1201,12 +1507,37 @@ export class AnimalSystem {
           }
           return;
         } else {
-          // Low stalk approach before circling & lunging
           this.steerToward(a, playerGX, playerGZ, spec.walkSpeed * 1.4, 4.5, dt);
           if (distToPlayer < 9.5) {
             a.state = 'circle';
             a.stateTimer = 0;
             a.cooldownTimer = 1.0 + (a.entityId % 3) * 0.5;
+          }
+          return;
+        }
+      }
+
+      // Priority 3: Hunt prey when hungry (respects rival territories unless very hungry!)
+      if (a.hunger < 76) {
+        const prey = this.findNearestHuntablePrey(a, isVeryHungry ? 38 : 28, isVeryHungry);
+        if (prey) {
+          a.targetEntityId = prey.entityId;
+          const distPrey = Math.hypot(prey.x - a.x, prey.z - a.z);
+          if (distPrey <= spec.attackRange + 0.55 && a.cooldownTimer <= 0) {
+            a.cooldownTimer = 1.15;
+            a.state = 'attack';
+            a.stateTimer = 0;
+            this.dealPredatorDamageToAnimal(a, prey, spec.attackDamage, distToPlayer);
+          } else {
+            a.state = distPrey < 14 ? 'attack' : 'stalk';
+            this.steerToward(
+              a,
+              prey.x,
+              prey.z,
+              distPrey < 14 ? spec.fastSpeed * 0.98 : spec.walkSpeed * 1.55,
+              6.2,
+              dt,
+            );
           }
           return;
         }
@@ -1231,12 +1562,19 @@ export class AnimalSystem {
         return;
       }
 
+      // Keep wandering inside pack territory unless very hungry
+      const dTerr = Math.hypot(a.x - a.territoryX, a.z - a.territoryZ);
+      if (!isVeryHungry && dTerr > a.territoryRadius * 0.95) {
+        this.steerToward(a, a.territoryX, a.territoryZ, spec.walkSpeed, 3.6, dt);
+        return;
+      }
+
       if (a.state === 'idle') {
         a.moveSpeed = 0;
         if (a.stateTimer > 3.0) {
           a.state = 'wander';
           a.stateTimer = 0;
-          this.pickWanderPoint(a, 18, elapsed);
+          this.pickWanderPoint(a, Math.min(18, a.territoryRadius * 0.8), elapsed);
         }
       } else {
         this.steerToward(a, a.targetX, a.targetZ, spec.walkSpeed, 3.2, dt);
@@ -1320,9 +1658,28 @@ export class AnimalSystem {
       return;
     }
 
-    // ─── 4. ARCTIC HARE (digs for plants, freezes on danger, sharp zigzag bolt) ───
+    // ─── 4. ARCTIC HARE (eats fruits & bushes, freezes & bolts from predators/player) ───
     if (a.species === 'arctic_hare') {
-      if (combatActive && distToPlayer < (playerSprinting ? 14.5 : 10.5) && a.state !== 'flee' && a.state !== 'freeze') {
+      const nearPred = this.findNearestPredator(a.x, a.z, 15.5);
+      if (nearPred && a.state !== 'flee' && a.state !== 'freeze') {
+        a.threatX = nearPred.x;
+        a.threatZ = nearPred.z;
+        a.hasThreat = true;
+        a.foodTargetKind = 'none';
+        a.foodTargetId = -1;
+        a.state = Math.hypot(nearPred.x - a.x, nearPred.z - a.z) < 6.5 ? 'flee' : 'freeze';
+        a.stateTimer = 0;
+        a.alarmTimer = 5.5;
+        return;
+      }
+
+      const hareAlarmDist = playerSprinting ? 14.5 : playerCrouching ? 4.2 : 10.5;
+      if (combatActive && distToPlayer < hareAlarmDist && a.state !== 'flee' && a.state !== 'freeze') {
+        a.threatX = playerGX;
+        a.threatZ = playerGZ;
+        a.hasThreat = true;
+        a.foodTargetKind = 'none';
+        a.foodTargetId = -1;
         a.state = 'freeze';
         a.stateTimer = 0;
         a.alarmTimer = 5.5;
@@ -1332,7 +1689,9 @@ export class AnimalSystem {
 
       if (a.state === 'freeze') {
         a.moveSpeed = 0;
-        if (a.stateTimer > 0.65 || distToPlayer < 5.5) {
+        const tX = nearPred ? nearPred.x : a.hasThreat ? a.threatX : playerGX;
+        const tZ = nearPred ? nearPred.z : a.hasThreat ? a.threatZ : playerGZ;
+        if (a.stateTimer > 0.65 || Math.hypot(tX - a.x, tZ - a.z) < 6.0) {
           a.state = 'flee';
           a.stateTimer = 0;
           a.alarmTimer = 5.0;
@@ -1342,18 +1701,81 @@ export class AnimalSystem {
 
       if (a.state === 'flee') {
         a.zigzagPhase += dt * 7.4;
-        const awayX = a.x - playerGX;
-        const awayZ = a.z - playerGZ;
+        const tX = nearPred ? nearPred.x : a.hasThreat ? a.threatX : playerGX;
+        const tZ = nearPred ? nearPred.z : a.hasThreat ? a.threatZ : playerGZ;
+        const awayX = a.x - tX;
+        const awayZ = a.z - tZ;
         const awayLen = Math.hypot(awayX, awayZ) || 1;
         const nx = awayX / awayLen;
         const nz = awayZ / awayLen;
         const zig = Math.sin(a.zigzagPhase) > 0 ? 1.1 : -1.1;
         this.steerToward(a, a.x + (nx - nz * zig) * 9, a.z + (nz + nx * zig) * 9, spec.fastSpeed, 9.0, dt);
-        if (a.alarmTimer <= 0 && distToPlayer > 22) {
+        if (a.alarmTimer <= 0 && !nearPred && distToPlayer > 22) {
+          a.state = 'dig';
+          a.stateTimer = 0;
+          a.hasThreat = false;
+        }
+        return;
+      }
+
+      if (a.state === 'eat_fruit' || a.state === 'browse_bush') {
+        const dFood = Math.hypot(a.targetX - a.x, a.targetZ - a.z);
+        if (dFood > 1.1) {
+          this.steerToward(a, a.targetX, a.targetZ, spec.walkSpeed * 1.25, 5.0, dt);
+          if (a.stateTimer > 10) {
+            a.foodTargetKind = 'none';
+            a.foodTargetId = -1;
+            a.state = 'dig';
+            a.stateTimer = 0;
+          }
+          return;
+        }
+        a.moveSpeed = 0;
+        if (a.stateTimer > (a.state === 'eat_fruit' ? 0.8 : 1.15)) {
+          if (a.state === 'eat_fruit' && a.foodTargetId >= 0) {
+            if (this.callbacks.onEatFruit?.(a.foodTargetId)) {
+              a.hunger = Math.min(100, a.hunger + 26);
+              this.spawnBurst(a.targetX, a.y + 0.25, a.targetZ, 4, '#ffd46e', 1.6, 0.16);
+            }
+          } else if (a.state === 'browse_bush' && a.foodTargetId >= 0) {
+            if (this.callbacks.onBrowseBush?.(a.foodTargetId)) {
+              a.hunger = Math.min(100, a.hunger + 22);
+              this.spawnBurst(a.targetX, a.y + 0.4, a.targetZ, 5, '#76c959', 1.8, 0.18);
+            }
+          }
+          a.foodTargetKind = 'none';
+          a.foodTargetId = -1;
+          a.foodSearchCooldown = 4.0;
           a.state = 'dig';
           a.stateTimer = 0;
         }
         return;
+      }
+
+      if (a.hunger < 68 && a.foodSearchCooldown <= 0) {
+        a.foodSearchCooldown = 2.6;
+        const fruit = this.callbacks.onFindFoodFruit?.(a.x, a.z, 16);
+        if (fruit) {
+          a.foodTargetKind = 'fruit';
+          a.foodTargetId = fruit.id;
+          a.targetX = fruit.x;
+          a.targetZ = fruit.z;
+          a.state = 'eat_fruit';
+          a.stateTimer = 0;
+          return;
+        }
+        if (a.hunger < 60) {
+          const bush = this.callbacks.onFindBush?.(a.x, a.z, 14);
+          if (bush) {
+            a.foodTargetKind = 'bush';
+            a.foodTargetId = bush.id;
+            a.targetX = bush.x;
+            a.targetZ = bush.z;
+            a.state = 'browse_bush';
+            a.stateTimer = 0;
+            return;
+          }
+        }
       }
 
       if (a.state === 'dig') {
@@ -1391,9 +1813,50 @@ export class AnimalSystem {
       return;
     }
 
-    // ─── 5. POLAR BEAR (roams alone, sniffs air, stalks slowly, charges, rears up before swipe) ───
+    // ─── 5. POLAR BEAR (solo territory, hunts prey when hungry, fights close rival predators) ───
     if (a.species === 'polar_bear') {
-      if (combatActive && Math.abs(playerGY - 1.7 - a.y) < 4.5 && (distToPlayer < 22 || a.provoked)) {
+      const isVeryHungry = a.hunger < 30;
+
+      // Priority 1: Fight any rival predator close by (another polar bear or wolf!)
+      const rival = this.findNearestRivalPredator(a, 12.5);
+      if (rival) {
+        a.targetEntityId = rival.entityId;
+        const distR = Math.hypot(rival.x - a.x, rival.z - a.z);
+        if (a.state === 'rear_windup') {
+          a.moveSpeed = 0;
+          a.yaw += angleDiff(Math.atan2(rival.x - a.x, rival.z - a.z), a.yaw) * (1 - Math.exp(-5 * dt));
+          if (a.stateTimer > 0.72) {
+            a.state = 'attack';
+            a.stateTimer = 0;
+            a.attackDidHit = false;
+          }
+          return;
+        }
+        if (a.state === 'attack') {
+          a.moveSpeed = 0;
+          if (!a.attackDidHit && a.stateTimer > 0.16) {
+            a.attackDidHit = true;
+            if (distR <= spec.attackRange + 1.0) {
+              this.dealPredatorDamageToAnimal(a, rival, spec.attackDamage, distToPlayer);
+            }
+          }
+          if (a.stateTimer > 0.56) {
+            a.state = 'charge';
+            a.stateTimer = 0;
+          }
+          return;
+        }
+        this.steerToward(a, rival.x, rival.z, spec.fastSpeed, 4.8, dt);
+        if (distR <= spec.attackRange + 0.3) {
+          a.state = 'rear_windup';
+          a.stateTimer = 0;
+          if (distToPlayer < 36) this.callbacks.onBearRoar();
+        }
+        return;
+      }
+
+      const bearDetectDist = playerCrouching ? 8.0 : 22;
+      if (combatActive && Math.abs(playerGY - 1.7 - a.y) < 4.5 && (distToPlayer < bearDetectDist || a.provoked)) {
         if (a.state === 'rear_windup') {
           a.moveSpeed = 0;
           a.yaw += angleDiff(Math.atan2(dxP, dzP), a.yaw) * (1 - Math.exp(-5 * dt));
@@ -1430,12 +1893,65 @@ export class AnimalSystem {
           }
           return;
         }
-        // Stalk slowly toward player then charge!
         this.steerToward(a, playerGX, playerGZ, spec.walkSpeed * 1.15, 3.6, dt);
-        if (a.stateTimer > 2.2 || distToPlayer < 11.5) {
+        if (a.stateTimer > 2.2 || distToPlayer < (playerCrouching ? 6.5 : 11.5)) {
           a.state = 'charge';
           a.stateTimer = 0;
         }
+        return;
+      }
+
+      // Priority 3: Hunt prey when hungry (respects rival territories unless very hungry!)
+      if (a.hunger < 76) {
+        const prey = this.findNearestHuntablePrey(a, isVeryHungry ? 38 : 26, isVeryHungry);
+        if (prey) {
+          a.targetEntityId = prey.entityId;
+          const distPrey = Math.hypot(prey.x - a.x, prey.z - a.z);
+          if (a.state === 'rear_windup') {
+            a.moveSpeed = 0;
+            a.yaw += angleDiff(Math.atan2(prey.x - a.x, prey.z - a.z), a.yaw) * (1 - Math.exp(-5 * dt));
+            if (a.stateTimer > 0.65) {
+              a.state = 'attack';
+              a.stateTimer = 0;
+              a.attackDidHit = false;
+            }
+            return;
+          }
+          if (a.state === 'attack') {
+            a.moveSpeed = 0;
+            if (!a.attackDidHit && a.stateTimer > 0.14) {
+              a.attackDidHit = true;
+              if (distPrey <= spec.attackRange + 0.9) {
+                this.dealPredatorDamageToAnimal(a, prey, spec.attackDamage, distToPlayer);
+              }
+            }
+            if (a.stateTimer > 0.5) {
+              a.state = 'charge';
+              a.stateTimer = 0;
+            }
+            return;
+          }
+          this.steerToward(
+            a,
+            prey.x,
+            prey.z,
+            distPrey < 14 ? spec.fastSpeed : spec.walkSpeed * 1.25,
+            4.5,
+            dt,
+          );
+          if (distPrey <= spec.attackRange + 0.25) {
+            a.state = 'rear_windup';
+            a.stateTimer = 0;
+            if (distToPlayer < 36) this.callbacks.onBearRoar();
+          }
+          return;
+        }
+      }
+
+      // Keep wandering inside own territory unless very hungry
+      const dTerr = Math.hypot(a.x - a.territoryX, a.z - a.territoryZ);
+      if (!isVeryHungry && dTerr > a.territoryRadius * 0.95) {
+        this.steerToward(a, a.territoryX, a.territoryZ, spec.walkSpeed, 2.8, dt);
         return;
       }
 
@@ -1444,7 +1960,7 @@ export class AnimalSystem {
         if (a.stateTimer > 3.2) {
           a.state = 'wander';
           a.stateTimer = 0;
-          this.pickWanderPoint(a, 20, elapsed);
+          this.pickWanderPoint(a, Math.min(20, a.territoryRadius * 0.8), elapsed);
         }
         return;
       }
@@ -1477,7 +1993,7 @@ export class AnimalSystem {
         );
       }
 
-      if (combatActive && distToPlayer < 20) {
+      if (combatActive && distToPlayer < (playerCrouching ? 8.0 : 20)) {
         // Curious: gracefully circle around the player
         const orbitR = 5.6 + (a.entityId % 3) * 1.1;
         const desiredAng = a.slotAngleOffset + elapsed * 0.72;
@@ -1555,7 +2071,9 @@ export class AnimalSystem {
       if (r.neckPivot) {
         let targetNeckX = 0.0;
         if (sleeping) targetNeckX = 0.85;
-        else if (a.state === 'graze') {
+        else if (a.state === 'eat_fruit' || a.state === 'browse_bush') {
+          targetNeckX = a.moveSpeed > 0.2 ? 0.35 : 1.05 + Math.sin(elapsed * 8.5 + a.phase) * 0.14;
+        } else if (a.state === 'graze') {
           // Periodically lifts head up while grazing to watch for predators!
           targetNeckX = Math.sin(elapsed * 0.75 + a.phase) > 0.35 ? -0.1 : 1.05;
         }
@@ -1583,7 +2101,16 @@ export class AnimalSystem {
       }
     } else if (a.species === 'arctic_hare') {
       if (r.headPivot) {
-        r.headPivot.rotation.x = a.state === 'dig' ? 0.65 : a.state === 'freeze' ? -0.12 : 0;
+        r.headPivot.rotation.x =
+          a.state === 'eat_fruit' || a.state === 'browse_bush'
+            ? a.moveSpeed > 0.2
+              ? 0.15
+              : 0.58 + Math.sin(elapsed * 12 + a.phase) * 0.12
+            : a.state === 'dig'
+              ? 0.65
+              : a.state === 'freeze'
+                ? -0.12
+                : 0;
       }
     } else if (a.species === 'polar_bear') {
       let targetPitch = 0;
@@ -1714,6 +2241,27 @@ export class AnimalSystem {
       p.sprite.scale.setScalar(p.startScale + (p.endScale - p.startScale) * t);
       p.sprite.material.opacity = (1 - t) * 0.72;
     }
+  }
+
+  public tryHuntPreyNear(x: number, z: number, radius: number): boolean {
+    const rSq = radius * radius;
+    let best: AnimalInstance | null = null;
+    let bestDSq = rSq;
+    for (const a of this.animals.values()) {
+      if (a.state === 'dead') continue;
+      if (a.species !== 'deer' && a.species !== 'arctic_hare') continue;
+      const dx = a.x - x;
+      const dz = a.z - z;
+      const dSq = dx * dx + dz * dz;
+      if (dSq < bestDSq) {
+        bestDSq = dSq;
+        best = a;
+      }
+    }
+    if (!best) return false;
+    best.damageable.health = 0;
+    this.killAnimal(best);
+    return true;
   }
 
   public dispose(): void {

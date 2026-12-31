@@ -4,16 +4,35 @@ import { mix32 } from '../noise';
 import { sampleSlope, sampleTerrainFull } from '../terrainMath';
 import { SEA_LEVEL } from '../types';
 import { EcosystemSystem } from '../vegetation/fruits';
+import { Damageable, DamageEvent } from '../interaction/damageable';
+import { RegisteredWorldTarget } from '../interaction/interactionSystem';
 import { SpeciesId } from '../vegetation/species';
 
 export type DisperserKind = 'songbird' | 'squirrel' | 'desert_finch' | 'snow_bird';
+
+export interface SeedDisperserCallbacks {
+  onRegisterTarget?: (target: RegisteredWorldTarget) => void;
+  onUnregisterTarget?: (id: number) => void;
+  onDisperserHit?: (strength: number) => void;
+  onDisperserDefeated?: (
+    kind: DisperserKind,
+    x: number,
+    y: number,
+    z: number,
+    carriedSpecies: SpeciesId | null,
+  ) => void;
+}
 
 type DisperserAIState = 'roam' | 'seek_fruit' | 'carry' | 'plant' | 'rest';
 
 interface DisperserEntity {
   id: number;
+  entityId: number;
   kind: DisperserKind;
   isBird: boolean;
+  dead: boolean;
+  damageable: Damageable;
+  target: RegisteredWorldTarget;
   root: THREE.Group;
   leftWing?: THREE.Group;
   rightWing?: THREE.Group;
@@ -68,7 +87,9 @@ export class SeedDisperserSystem {
   private readonly sharedMats: THREE.Material[] = [];
 
   private readonly maxActive: number;
+  private readonly callbacks?: SeedDisperserCallbacks;
   private nextId = 1;
+  private nextEntityId = 70000;
   private spawnCheckTimer = 0;
   private starterSpawned = false;
   private visible = true;
@@ -94,11 +115,13 @@ export class SeedDisperserSystem {
     ecosystem: EcosystemSystem,
     seedHash: number,
     isMobile: boolean,
+    callbacks?: SeedDisperserCallbacks,
   ) {
     this.scene = scene;
     this.ecosystem = ecosystem;
     this.seedHash = seedHash;
     this.isMobile = isMobile;
+    this.callbacks = callbacks;
     this.maxActive = isMobile ? MAX_DISPERSERS_MOBILE : MAX_DISPERSERS_DESKTOP;
 
     // Bird primitives
@@ -153,11 +176,13 @@ export class SeedDisperserSystem {
     this.seedHash = seedHash;
     for (let i = 0; i < this.entities.length; i++) {
       const e = this.entities[i];
+      this.callbacks?.onUnregisterTarget?.(e.entityId);
       this.scene.remove(e.root);
       e.seedMat.dispose();
     }
     this.entities.length = 0;
     this.nextId = 1;
+    this.nextEntityId = 70000;
     this.spawnCheckTimer = 0;
     this.starterSpawned = false;
   }
@@ -379,10 +404,68 @@ export class SeedDisperserSystem {
 
     this.scene.add(root);
 
-    const entity: DisperserEntity = {
+    const entityId = this.nextEntityId++;
+    const maxHp = isBird ? 10 : 12;
+    let entity!: DisperserEntity;
+
+    const damageable: Damageable = {
+      id: entityId,
+      kind: 'enemy',
+      maxHealth: maxHp,
+      health: maxHp,
+      get destroyed() {
+        return entity.dead;
+      },
+      takeDamage: (event: DamageEvent): number => {
+        if (entity.dead) return 0;
+        const before = damageable.health;
+        damageable.health = Math.max(0, damageable.health - event.amount);
+        const dealt = before - damageable.health;
+        if (dealt <= 0) return 0;
+
+        this.callbacks?.onDisperserHit?.(Math.min(1, 0.45 + event.amount / 25));
+
+        if (damageable.health <= 0) {
+          entity.dead = true;
+          this.callbacks?.onUnregisterTarget?.(entity.entityId);
+          this.callbacks?.onDisperserDefeated?.(
+            entity.kind,
+            entity.x,
+            entity.y,
+            entity.z,
+            entity.carriedSpecies,
+          );
+        } else {
+          // Flee sharply away from threat if hit and still alive
+          const fleeX = entity.x + event.dirX * (entity.isBird ? 18 : 12);
+          const fleeZ = entity.z + event.dirZ * (entity.isBird ? 18 : 12);
+          const fs = sampleTerrainFull(fleeX, fleeZ, this.seedHash);
+          entity.targetX = fleeX;
+          entity.targetZ = fleeZ;
+          entity.targetY = entity.isBird ? fs.height + 7.5 : fs.height;
+          entity.state = 'roam';
+          entity.stateTimer = 4.0;
+        }
+        return dealt;
+      },
+    };
+
+    const target: RegisteredWorldTarget = {
+      damageable,
+      getPosition: (out: THREE.Vector3) =>
+        out.set(entity.x, entity.y - (entity.isBird ? 0.25 : 0), entity.z),
+      radius: isBird ? 0.52 : 0.48,
+      height: isBird ? 0.72 : 0.65,
+    };
+
+    entity = {
       id,
+      entityId,
       kind,
       isBird,
+      dead: false,
+      damageable,
+      target,
       root,
       leftWing,
       rightWing,
@@ -405,6 +488,7 @@ export class SeedDisperserSystem {
       carriedSpecies: null,
     };
 
+    this.callbacks?.onRegisterTarget?.(target);
     this.pickRoamTarget(entity, gx, gz);
     this.entities.push(entity);
     return entity;
@@ -513,7 +597,10 @@ export class SeedDisperserSystem {
 
       const pdx = e.x - playerX;
       const pdz = e.z - playerZ;
-      if (pdx * pdx + pdz * pdz > despawnSq) {
+      if (e.dead || pdx * pdx + pdz * pdz > despawnSq) {
+        if (!e.dead) {
+          this.callbacks?.onUnregisterTarget?.(e.entityId);
+        }
         this.scene.remove(e.root);
         e.seedMat.dispose();
         const last = this.entities.length - 1;
@@ -650,6 +737,7 @@ export class SeedDisperserSystem {
   public dispose(): void {
     for (let i = 0; i < this.entities.length; i++) {
       const e = this.entities[i];
+      this.callbacks?.onUnregisterTarget?.(e.entityId);
       this.scene.remove(e.root);
       e.seedMat.dispose();
     }

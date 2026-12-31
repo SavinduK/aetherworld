@@ -16,11 +16,13 @@ interface TouchControlsProps {
   shieldUnlocked: boolean;
   offHandSpell: 'shock' | 'shield';
   isBlocking: boolean;
+  crouching?: boolean;
   onMoveChange: (x: number, z: number) => void;
   onSprintChange: (active: boolean) => void;
   onJumpChange: (active: boolean) => void;
   onActionChange: (active: boolean) => void;
   onBlockChange: (active: boolean) => void;
+  onCrouchChange?: (active: boolean) => void;
 }
 
 type ArrowKey = 'up' | 'down' | 'left' | 'right';
@@ -31,11 +33,13 @@ export function TouchControls({
   shieldUnlocked,
   offHandSpell,
   isBlocking,
+  crouching = false,
   onMoveChange,
   onSprintChange,
   onJumpChange,
   onActionChange,
   onBlockChange,
+  onCrouchChange,
 }: TouchControlsProps) {
   const arrowPointersRef = useRef<Record<ArrowKey, Set<number>>>({
     up: new Set(),
@@ -190,8 +194,30 @@ export function TouchControls({
         <div />
       </div>
 
-      {/* Right: Jump (left of Run), Run, and Lightning Cast buttons */}
+      {/* Right: Crouch, Jump, Run, and Lightning Cast buttons */}
       <div className="pointer-events-auto flex items-end gap-2 sm:gap-3">
+        {onCrouchChange && (
+          <button
+            type="button"
+            aria-label="Toggle crouch"
+            onPointerDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onCrouchChange(!crouching);
+            }}
+            onTouchStart={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.preventDefault()}
+            className={`flex h-11 w-11 sm:h-12 sm:w-12 touch-none select-none flex-col items-center justify-center rounded-full border text-[9px] font-semibold tracking-wide transition-transform duration-100 ${
+              crouching
+                ? 'scale-95 border-[#7be3f5] bg-[#36bfff]/85 text-[#0c1d28]'
+                : 'border-white/24 bg-[#132029]/66 text-[#eef5f7]'
+            }`}
+          >
+            <ChevronDown className="h-4 w-4" />
+            <span className="mt-0.5 leading-none">Low</span>
+          </button>
+        )}
+
         <button
           type="button"
           aria-label="Jump"

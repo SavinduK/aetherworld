@@ -38,10 +38,15 @@ export class WizardHands {
   private lookLagX = 0;
   private lookLagY = 0;
   private swingTimer = 0;
-  private heldVisualKind: 'none' | 'log' | 'flint_knife' | 'flint_axe' = 'none';
+  private heldVisualKind: 'none' | 'log' | 'flint_knife' | 'flint_axe' | 'wooden_spear' | 'magic_staff' | 'ruin_staff' = 'none';
   private heldLogGroup!: THREE.Group;
   private heldKnifeGroup!: THREE.Group;
   private heldAxeGroup!: THREE.Group;
+  private heldSpearGroup!: THREE.Group;
+  private heldStaffGroup!: THREE.Group;
+  private heldRuinStaffGroup!: THREE.Group;
+  private staffCrystalMat!: THREE.MeshStandardMaterial;
+  private ruinStaffCrystalMat!: THREE.MeshStandardMaterial;
   private readonly extraMats: THREE.Material[] = [];
 
   private readonly _worldPos = new THREE.Vector3();
@@ -137,13 +142,152 @@ export class WizardHands {
     axeGroup.visible = false;
     this.rightEquipSocket.add(axeGroup);
     this.heldAxeGroup = axeGroup;
+
+    // 4. Wooden Spear (Goblin Raider drop)
+    const spearGroup = new THREE.Group();
+    const sShaftGeo = this.trackGeo(new THREE.CylinderGeometry(0.011, 0.013, 0.56, 6));
+    const sLashGeo = this.trackGeo(new THREE.CylinderGeometry(0.018, 0.018, 0.04, 6));
+    const sTipGeo = this.trackGeo(new THREE.ConeGeometry(0.026, 0.14, 4));
+    sTipGeo.scale(0.55, 1.0, 1.15);
+    const sShaft = new THREE.Mesh(sShaftGeo, handleMat);
+    sShaft.position.y = 0.14;
+    spearGroup.add(sShaft);
+    const sLash = new THREE.Mesh(sLashGeo, lashMat);
+    sLash.position.y = 0.40;
+    spearGroup.add(sLash);
+    const sTip = new THREE.Mesh(sTipGeo, flintMat);
+    sTip.position.y = 0.48;
+    spearGroup.add(sTip);
+    spearGroup.position.set(-0.006, 0.01, -0.02);
+    spearGroup.rotation.set(1.22, 0.08, -0.08);
+    spearGroup.visible = false;
+    this.rightEquipSocket.add(spearGroup);
+    this.heldSpearGroup = spearGroup;
+
+    // 5. Magic Staff (carved oak shaft, gold prongs, glowing crystal tip)
+    const goldMat = new THREE.MeshStandardMaterial({
+      color: '#e6bc65',
+      roughness: 0.28,
+      metalness: 0.78,
+      flatShading: true,
+    });
+    const staffCrystalMat = new THREE.MeshStandardMaterial({
+      color: '#2fc6f6',
+      emissive: '#2fc6f6',
+      emissiveIntensity: 1.5,
+      roughness: 0.16,
+      metalness: 0.12,
+      flatShading: true,
+    });
+    this.extraMats.push(goldMat, staffCrystalMat);
+    this.staffCrystalMat = staffCrystalMat;
+
+    const staffGroup = new THREE.Group();
+    const stShaftGeo = this.trackGeo(new THREE.CylinderGeometry(0.012, 0.015, 0.54, 7));
+    const stCollarGeo = this.trackGeo(new THREE.CylinderGeometry(0.022, 0.017, 0.045, 7));
+    const stProngGeo = this.trackGeo(new THREE.BoxGeometry(0.009, 0.095, 0.014));
+    const stCrystalGeo = this.trackGeo(new THREE.OctahedronGeometry(0.032, 0));
+    stCrystalGeo.scale(0.82, 1.35, 0.82);
+
+    const stShaft = new THREE.Mesh(stShaftGeo, handleMat);
+    stShaft.position.y = 0.13;
+    staffGroup.add(stShaft);
+    const stCollar = new THREE.Mesh(stCollarGeo, goldMat);
+    stCollar.position.y = 0.40;
+    staffGroup.add(stCollar);
+
+    for (let i = 0; i < 3; i++) {
+      const a = (i / 3) * Math.PI * 2;
+      const prong = new THREE.Mesh(stProngGeo, goldMat);
+      prong.position.set(Math.sin(a) * 0.028, 0.45, Math.cos(a) * 0.028);
+      prong.rotation.set(Math.cos(a) * 0.28, 0, -Math.sin(a) * 0.28);
+      staffGroup.add(prong);
+    }
+
+    const stCrystal = new THREE.Mesh(stCrystalGeo, staffCrystalMat);
+    stCrystal.position.y = 0.48;
+    staffGroup.add(stCrystal);
+
+    staffGroup.position.set(-0.006, 0.01, -0.02);
+    staffGroup.rotation.set(1.06, 0.12, -0.10);
+    staffGroup.visible = false;
+    this.rightEquipSocket.add(staffGroup);
+    this.heldStaffGroup = staffGroup;
+
+    // 6. Guardian Staff (Ruin Guardian drop: weathered slate-iron shaft, stone ring collar, pale cyan crystal)
+    const ironMat = new THREE.MeshStandardMaterial({
+      color: '#46515c',
+      roughness: 0.48,
+      metalness: 0.62,
+      flatShading: true,
+    });
+    const stoneCollarMat = new THREE.MeshStandardMaterial({
+      color: '#73808c',
+      roughness: 0.82,
+      metalness: 0.14,
+      flatShading: true,
+    });
+    const ruinStaffCrystalMat = new THREE.MeshStandardMaterial({
+      color: '#7be3f5',
+      emissive: '#38bad9',
+      emissiveIntensity: 1.25,
+      roughness: 0.2,
+      metalness: 0.12,
+      flatShading: true,
+    });
+    this.extraMats.push(ironMat, stoneCollarMat, ruinStaffCrystalMat);
+    this.ruinStaffCrystalMat = ruinStaffCrystalMat;
+
+    const ruinStaffGroup = new THREE.Group();
+    const rsShaftGeo = this.trackGeo(new THREE.CylinderGeometry(0.013, 0.016, 0.56, 6));
+    const rsRingGeo = this.trackGeo(new THREE.TorusGeometry(0.036, 0.007, 5, 8));
+    const rsBandGeo = this.trackGeo(new THREE.CylinderGeometry(0.02, 0.019, 0.034, 6));
+    const rsCrystalGeo = this.trackGeo(new THREE.OctahedronGeometry(0.028, 0));
+    rsCrystalGeo.scale(0.76, 1.45, 0.76);
+
+    const rsShaft = new THREE.Mesh(rsShaftGeo, ironMat);
+    rsShaft.position.y = 0.13;
+    ruinStaffGroup.add(rsShaft);
+
+    const rsBand = new THREE.Mesh(rsBandGeo, stoneCollarMat);
+    rsBand.position.y = 0.39;
+    ruinStaffGroup.add(rsBand);
+
+    const rsBandLower = new THREE.Mesh(rsBandGeo, stoneCollarMat);
+    rsBandLower.position.y = 0.22;
+    rsBandLower.scale.setScalar(0.84);
+    ruinStaffGroup.add(rsBandLower);
+
+    const rsRing = new THREE.Mesh(rsRingGeo, stoneCollarMat);
+    rsRing.position.y = 0.455;
+    ruinStaffGroup.add(rsRing);
+
+    const rsCrystal = new THREE.Mesh(rsCrystalGeo, ruinStaffCrystalMat);
+    rsCrystal.position.y = 0.455;
+    ruinStaffGroup.add(rsCrystal);
+
+    ruinStaffGroup.position.set(-0.006, 0.01, -0.02);
+    ruinStaffGroup.rotation.set(1.06, 0.12, -0.10);
+    ruinStaffGroup.visible = false;
+    this.rightEquipSocket.add(ruinStaffGroup);
+    this.heldRuinStaffGroup = ruinStaffGroup;
   }
 
-  public setMainHandItem(kind: 'none' | 'log' | 'flint_knife' | 'flint_axe'): void {
+  public setMainHandItem(kind: 'none' | 'log' | 'flint_knife' | 'flint_axe' | 'wooden_spear' | 'magic_staff' | 'ruin_staff'): void {
     this.heldVisualKind = kind;
     this.heldLogGroup.visible = kind === 'log';
     this.heldKnifeGroup.visible = kind === 'flint_knife';
     this.heldAxeGroup.visible = kind === 'flint_axe';
+    this.heldSpearGroup.visible = kind === 'wooden_spear';
+    this.heldStaffGroup.visible = kind === 'magic_staff';
+    this.heldRuinStaffGroup.visible = kind === 'ruin_staff';
+  }
+
+  public setStaffColor(hex: string): void {
+    this.staffCrystalMat.color.set(hex);
+    this.staffCrystalMat.emissive.set(hex);
+    this.ruinStaffCrystalMat.color.set(hex);
+    this.ruinStaffCrystalMat.emissive.set(hex);
   }
 
   public triggerToolSwing(): void {
@@ -324,16 +468,34 @@ export class WizardHands {
     this.applyHandPose(this.leftHand, -1, halfW, halfH, handDepth, this.leftSpellBlend, elapsed, -ltX, ltY, offHandSpell === 'shield');
     this.applyHandPose(this.rightHand, 1, halfW, halfH, handDepth, this.rightCastBlend, elapsed, tremX, tremY, false);
 
-    // Punchy downward chop/slash when swinging flint knife or axe
-    if (this.swingTimer > 0 && (this.heldVisualKind === 'flint_knife' || this.heldVisualKind === 'flint_axe')) {
+    // Punchy downward chop/slash when swinging flint knife/axe, forward jab for wooden spear
+    if (this.swingTimer > 0 && this.heldVisualKind === 'wooden_spear') {
+      const t = 1 - this.swingTimer / 0.24;
+      const thrust = Math.sin(t * Math.PI);
+      this.rightHand.root.position.z -= thrust * 0.14;
+      this.rightHand.root.position.y += thrust * 0.025;
+      this.rightHand.root.rotation.x += thrust * 0.14;
+    } else if (this.swingTimer > 0 && (this.heldVisualKind === 'flint_knife' || this.heldVisualKind === 'flint_axe')) {
       const t = 1 - this.swingTimer / 0.24;
       const swing = Math.sin(t * Math.PI);
       this.rightHand.root.rotation.x -= swing * 0.92;
       this.rightHand.root.rotation.z -= swing * 0.45;
       this.rightHand.root.position.y -= swing * 0.04;
+    } else if (this.swingTimer > 0 && (this.heldVisualKind === 'magic_staff' || this.heldVisualKind === 'ruin_staff')) {
+      const t = 1 - this.swingTimer / 0.24;
+      const pulse = Math.sin(t * Math.PI);
+      this.rightHand.root.position.z -= pulse * 0.08;
+      this.rightHand.root.rotation.x += pulse * 0.16;
     } else if (this.heldVisualKind === 'log') {
       this.rightHand.root.position.y += 0.03;
       this.rightHand.root.position.x -= 0.05;
+    }
+    if (this.heldVisualKind === 'magic_staff') {
+      this.staffCrystalMat.emissiveIntensity =
+        1.25 + this.rightCastBlend * 1.4 + Math.sin(elapsed * 3.8) * 0.25;
+    } else if (this.heldVisualKind === 'ruin_staff') {
+      this.ruinStaffCrystalMat.emissiveIntensity =
+        0.95 + this.rightCastBlend * 1.15 + Math.sin(elapsed * 3.2) * 0.2;
     }
   }
 

@@ -17,20 +17,30 @@ import {
   XP_REWARDS,
 } from './skills/skillTree';
 import { sampleSlope, sampleTerrainFull } from './terrainMath';
-import { getSpawnMagicRuin } from './structures/magicRuins';
+import { getMagicRuinsNearBounds, getSpawnMagicRuin } from './structures/magicRuins';
 import { MagicRuinRenderer } from './structures/ruinRenderer';
 import { ChamberInteractTarget, ChamberSpawnPoint, SecretChamberSystem } from './structures/secretChamber';
 import { AnimalSystem } from './animals/animalSystem';
 import { SeedDisperserSystem } from './animals/dispersers';
+import { LootDropSystem, rollAnimalDrops, rollDisperserDrops } from './animals/lootDrops';
+import { GoblinRaiderSystem } from './factions/goblinRaiders';
+import { ElementalSystem } from './factions/elementals';
 import {
+  ARMOR_SLOT_KEYS,
+  ArmorSlotKey,
   CraftingRecipe,
   INVENTORY_SLOT_COUNT,
+  InventorySlot,
   InventorySnapshot,
   InventoryStore,
   ITEM_DEFS,
+  ItemId,
   MAX_HUNGER,
   SPECIES_TO_FRUIT_ITEM,
+  SPELL_SLOT_COUNT,
 } from './crafting/inventory';
+import { STAFF_SPELL_SPECS, StaffSpellSystem } from './spells/staffSpells';
+import { SavedWorld, upsertSavedWorld } from './worlds/worldStorage';
 import { OrbPlayerOutcome, SoulGuardianSystem } from './enemies/soulGuardian';
 import {
   CHUNK_SIZE,
@@ -61,6 +71,7 @@ const MANA_REGEN_PER_SEC = 18;
 const MANA_REGEN_DELAY = 0.45;
 const MANA_RECOVER_THRESHOLD = 12;
 const CAST_PULSE_INTERVAL = 0.24; // spaced ~0.2 s pulses while held so bolts stay crisp
+const DAY_CYCLE_DURATION_SEC = 720; // 12-minute full 24h cycle (~7m day, ~5m night)
 
 export interface EngineCallbacks {
   onHudUpdate: (state: GameHudState) => void;
@@ -85,11 +96,15 @@ export class TerrainEngine {
   private readonly chambers: SecretChamberSystem;
   private readonly guardians: SoulGuardianSystem;
   private readonly animals: AnimalSystem;
+  private readonly goblins: GoblinRaiderSystem;
+  private readonly elementals: ElementalSystem;
   private readonly dispersers: SeedDisperserSystem;
+  private readonly lootDrops: LootDropSystem;
   private readonly interaction: WorldInteractionSystem;
   private readonly player: PlayerController;
   private readonly wizardHands: WizardHands;
   private readonly lightning: LightningAttack;
+  private readonly staffSpells: StaffSpellSystem;
   private readonly shieldVisual: ShieldSpellVisual;
   private readonly skills: SkillProgressionStore;
   private readonly inventory = new InventoryStore();
@@ -99,6 +114,11 @@ export class TerrainEngine {
   private seedHash = hashSeed(DEFAULT_SEED);
   private loadRadius = DEFAULT_LOAD_RADIUS;
   private mode: GameMode = 'title';
+  private menuBackdropActive = true;
+  private activeWorld: SavedWorld | null = null;
+  private worldPlayTime = 0;
+  private autoSaveTimer = 0;
+  private readonly onBeforeUnloadHandler: () => void;
 
   // Survival & magic resources
   private life = MAX_LIFE;
@@ -111,6 +131,7 @@ export class TerrainEngine {
   private shieldBreakLock = 0;
   private shieldCastRejected = false;
   private pulseCooldown = 0;
+  private staffCastCooldown = 0;
   private toolSwingCooldown = 0;
   private starveToastCooldown = 0;
   private logHandsToastCooldown = 0;
@@ -122,6 +143,7 @@ export class TerrainEngine {
   private spawnZ = 0;
   private spawnYaw = 0;
   private spawnPlatformY = 0;
+  private spawnRuinId = -1;
   private customSpawn: ChamberSpawnPoint | null = null;
   private activeInteract: ChamberInteractTarget | null = null;
   private nearbyFruit: { id: number; speciesId: import('./vegetation/species').SpeciesId; name: string; x: number; y: number; z: number } | null = null;
@@ -216,11 +238,51 @@ export class TerrainEngine {
       this.rig.isMobile,
     );
 
+    this.lootDrops = new LootDropSystem(this.rig.scene, this.seedHash, {
+      canCollect: (itemId, count) => this.inventory.canAddItem(itemId, count),
+      onCollect: (itemId, count) => {
+        const added = this.inventory.addItem(itemId, count);
+        if (added > 0) {
+          this.notifyInventory();
+          this.audio.playLogPickup();
+          const def = ITEM_DEFS[itemId];
+          const label =
+            added > 1 && itemId !== 'raw_meat' && itemId !== 'small_meat'
+              ? def.name.endsWith('y')
+                ? `${def.name.slice(0, -1)}ies`
+                : `${def.name}s`
+              : def.name;
+          this.showToast(`+${added} ${label}`, 1.8);
+          this.emitHud();
+        }
+      },
+      onBagFull: () => {
+        this.showToast('Inventory full', 1.6);
+      },
+    });
+
     this.dispersers = new SeedDisperserSystem(
       this.rig.scene,
       this.ecosystem,
       this.seedHash,
       this.rig.isMobile,
+      {
+        onRegisterTarget: (target) => this.interaction.registerDamageable(target),
+        onUnregisterTarget: (id) => this.interaction.unregisterDamageable(id),
+        onDisperserHit: (strength) => this.audio.playAnimalHit(strength),
+        onDisperserDefeated: (kind, x, y, z, carriedSpecies) => {
+          const drops = rollDisperserDrops(kind, carriedSpecies);
+          this.lootDrops.spawnDrops(
+            x,
+            y,
+            z,
+            drops,
+            this.chunkManager.originX,
+            this.chunkManager.originZ,
+          );
+          this.audio.playAnimalHit(0.9);
+        },
+      },
     );
 
     this.rocks = new RockRenderer(
@@ -330,8 +392,21 @@ export class TerrainEngine {
           this.skills.markYellowRuinCleared();
         }
         this.awardXp(XP_REWARDS.guardianKill, `+${XP_REWARDS.guardianKill} XP`);
+        this.lootDrops.spawnDrops(
+          ruin.x,
+          ruin.platformY + 0.6,
+          ruin.z + 2.2,
+          [
+            { itemId: 'ruin_staff', count: 1 },
+            { itemId: 'magic_crystal', count: 1 },
+            { itemId: 'rune_shock', count: 1 },
+          ],
+          this.chunkManager.originX,
+          this.chunkManager.originZ,
+        );
         this.audio.playChamberOpen();
         this.chamberRumbleShake = 0.85;
+        this.saveActiveWorld();
       },
       onEnemyParalysed: () => {
         this.showToast('Paralysed!', 1.1);
@@ -349,14 +424,97 @@ export class TerrainEngine {
       onBearRoar: () => this.audio.playBearRoar(),
       onStagRoots: () => this.audio.playStagRoots(),
       onIceShardLaunch: () => this.audio.playIceShard(),
-      onAnimalDefeated: (_species, xpReward) => {
+      onAnimalDefeated: (species, xpReward, x, y, z, isMale) => {
         if (xpReward > 0) {
           this.awardXp(xpReward, `+${xpReward} XP`);
+        }
+        const drops = rollAnimalDrops(species, isMale);
+        if (drops.length > 0) {
+          this.lootDrops.spawnDrops(
+            x,
+            y,
+            z,
+            drops,
+            this.chunkManager.originX,
+            this.chunkManager.originZ,
+          );
         }
       },
       onEnemyParalysed: () => {
         this.showToast('Paralysed!', 1.1);
       },
+      onFindFoodFruit: (x, z, radius) => this.ecosystem.findNearestFallenFruit(x, z, radius),
+      onEatFruit: (fruitId) => this.ecosystem.takeFruit(fruitId),
+      onFindBush: (x, z, radius) => this.interaction.findNearestEdibleBush(x, z, radius),
+      onBrowseBush: (plantId) => this.interaction.browseBush(plantId),
+    });
+
+    this.goblins = new GoblinRaiderSystem(this.rig.scene, this.seedHash, this.rig.isMobile, {
+      onRegisterTarget: (target) => this.interaction.registerDamageable(target),
+      onUnregisterTarget: (id) => this.interaction.unregisterDamageable(id),
+      onDamagePlayer: (amount, _dirX, _dirZ, unblockable): OrbPlayerOutcome =>
+        this.handleIncomingPlayerDamage(amount, unblockable),
+      onGoblinHit: (strength) => this.audio.playAnimalHit(strength),
+      onGoblinDefeated: (_isLeader, x, y, z, drops, xpReward) => {
+        if (xpReward > 0) {
+          this.awardXp(xpReward, `+${xpReward} XP`);
+        }
+        if (drops.length > 0) {
+          this.lootDrops.spawnDrops(
+            x,
+            y,
+            z,
+            drops,
+            this.chunkManager.originX,
+            this.chunkManager.originZ,
+          );
+        }
+        this.audio.playAnimalHit(0.85);
+      },
+      onFindElementalTarget: (x, z, radius) => this.elementals.findNearestElemental(x, z, radius),
+      onDamageElemental: (elementalId, amount, hitX, hitY, hitZ, dirX, dirZ) =>
+        this.elementals.damageElementalById(elementalId, amount, hitX, hitY, hitZ, dirX, dirZ),
+      onTryHuntPrey: (x, z, radius) => this.animals.tryHuntPreyNear(x, z, radius),
+    });
+
+    this.elementals = new ElementalSystem(this.rig.scene, this.seedHash, this.rig.isMobile, {
+      onRegisterTarget: (target) => this.interaction.registerDamageable(target),
+      onUnregisterTarget: (id) => this.interaction.unregisterDamageable(id),
+      onDamagePlayer: (amount, _dirX, _dirZ, unblockable, slowDuration, slowMult): OrbPlayerOutcome =>
+        this.handleIncomingPlayerDamage(amount, unblockable, slowDuration, slowMult),
+      onKnockbackPlayer: (dirX, dirZ, strength, lift) => {
+        this.player.applyKnockback(dirX, dirZ, strength, lift);
+        this.playerHitShake = Math.min(1, this.playerHitShake + 0.65);
+      },
+      onIgniteBush: (gx, gz, radius) => {
+        this.interaction.igniteBushesNear(gx, gz, radius);
+      },
+      onElementalHit: (strength) => this.audio.playStoneHit(strength),
+      onElementalSlam: () => {
+        this.audio.playTreeCrash(0.85);
+        this.chamberRumbleShake = Math.max(this.chamberRumbleShake, 0.7);
+      },
+      onElementalDefeated: (_kind, x, y, z, drops, xpReward) => {
+        if (xpReward > 0) {
+          this.awardXp(xpReward, `+${xpReward} XP`);
+        }
+        if (drops.length > 0) {
+          this.lootDrops.spawnDrops(
+            x,
+            y,
+            z,
+            drops,
+            this.chunkManager.originX,
+            this.chunkManager.originZ,
+          );
+        }
+        this.audio.playStoneBreak(0.9);
+      },
+      onFindGoblinTarget: (x, z, radius) => this.goblins.findNearestGoblin(x, z, radius),
+      onDamageGoblin: (goblinId, amount, hitX, hitY, hitZ, dirX, dirZ) =>
+        this.goblins.damageGoblinById(goblinId, amount, hitX, hitY, hitZ, dirX, dirZ),
+      onDamageGoblinsInRadius: (gx, gz, radius, amount) =>
+        this.goblins.applyDamageNear(gx, gz, radius, amount),
     });
 
     // Mount first-person wizard hands directly onto the camera
@@ -369,6 +527,33 @@ export class TerrainEngine {
 
     // Mount thin 0.2 s dual-hand lightning spell in world scene
     this.lightning = new LightningAttack(this.rig.scene);
+    this.staffSpells = new StaffSpellSystem(this.rig.scene, this.seedHash, {
+      onHitEntities: (kind, gx, gy, gz, radius, damage, dirX, dirZ, stopOnFirst) =>
+        this.interaction.damageEntitiesInRadius(
+          gx,
+          gy,
+          gz,
+          radius,
+          damage,
+          dirX,
+          dirZ,
+          kind === 'fireball' ? 'fire' : 'energy_orb',
+          stopOnFirst,
+        ),
+      onFireballImpact: (gx, gz, radius) => {
+        this.interaction.igniteBushesNear(gx, gz, radius);
+      },
+      onImpactSound: (kind) => {
+        if (kind === 'quake') {
+          this.audio.playTreeCrash(0.65);
+          this.chamberRumbleShake = Math.max(this.chamberRumbleShake, 0.45);
+        } else if (kind === 'fireball') {
+          this.audio.playStoneBreak(0.5);
+        } else {
+          this.audio.playIceShard();
+        }
+      },
+    });
     this.syncCombatStats();
 
     this.player = new PlayerController();
@@ -392,6 +577,10 @@ export class TerrainEngine {
     this.onContextRestoredHandler = () => {
       this.callbacks.onContextLost(false);
     };
+    this.onBeforeUnloadHandler = () => {
+      this.saveActiveWorld();
+    };
+    window.addEventListener('beforeunload', this.onBeforeUnloadHandler);
     this.rig.renderer.domElement.addEventListener('webglcontextlost', this.onContextLostHandler);
     this.rig.renderer.domElement.addEventListener('webglcontextrestored', this.onContextRestoredHandler);
 
@@ -421,9 +610,18 @@ export class TerrainEngine {
       this.wizardHands.setMainHandItem('log');
     } else if (hand.kind === 'tool') {
       this.wizardHands.setMainHandItem(hand.id);
+      if (hand.id === 'magic_staff' || hand.id === 'ruin_staff') {
+        const active = this.inventory.getActiveSpell();
+        const spec =
+          active === 'spell_shock' || active === 'spell_frost' || active === 'spell_fireball' || active === 'spell_quake'
+            ? STAFF_SPELL_SPECS[active]
+            : STAFF_SPELL_SPECS.spell_shock;
+        this.wizardHands.setStaffColor(spec.color);
+      }
     } else {
       this.wizardHands.setMainHandItem('none');
     }
+    this.syncCombatStats();
   }
 
   private notifyInventory(): void {
@@ -445,6 +643,7 @@ export class TerrainEngine {
     this.audio.playLogPickup();
     this.notifyInventory();
     this.showToast(`Ate ${res.itemName} · +${Math.round(res.restored)}% hunger`, 1.8);
+    this.saveActiveWorld();
     this.emitHud();
   }
 
@@ -455,6 +654,66 @@ export class TerrainEngine {
     this.notifyInventory();
     const def = ITEM_DEFS[res.id];
     this.showToast(res.equipped ? `Equipped ${def.name}` : `Stowed ${def.name}`, 1.6);
+    this.emitHud();
+  }
+
+  public equipArmorSlot(slotIndex: number): void {
+    const res = this.inventory.equipArmorFromSlot(slotIndex);
+    if (!res) return;
+    this.audio.playCrystalChime();
+    this.notifyInventory();
+    this.showToast(`Equipped ${res.name} (${this.inventory.getTotalArmorDefense()}% DEF)`, 1.8);
+    this.saveActiveWorld();
+    this.emitHud();
+  }
+
+  public unequipArmorSlot(part: ArmorSlotKey): void {
+    const res = this.inventory.unequipArmor(part);
+    if (!res.ok) {
+      if (res.reason) this.showToast(res.reason, 1.6);
+      return;
+    }
+    this.audio.playLogPickup();
+    this.notifyInventory();
+    this.showToast(`Removed ${res.name}`, 1.5);
+    this.saveActiveWorld();
+    this.emitHud();
+  }
+
+  public selectSpellSlot(slot: 0 | 1 | 2): void {
+    this.inventory.setActiveSpellSlot(slot);
+    this.notifyInventory();
+    const active = this.inventory.getActiveSpell();
+    this.audio.playCrystalChime();
+    if (active) {
+      this.showToast(`Spell ${slot + 1}: ${ITEM_DEFS[active].name}`, 1.4);
+    } else {
+      this.showToast(`Spell Slot ${slot + 1}: Storm (Default)`, 1.2);
+    }
+    this.saveActiveWorld();
+    this.emitHud();
+  }
+
+  public equipSpellSlot(slotIndex: number): void {
+    const res = this.inventory.equipSpellFromSlot(slotIndex);
+    if (!res) return;
+    this.audio.playCrystalChime();
+    this.notifyInventory();
+    this.showToast(`Equipped ${res.name} (Slot ${res.slot + 1})`, 1.7);
+    this.saveActiveWorld();
+    this.emitHud();
+  }
+
+  public unequipSpellSlot(slot: 0 | 1 | 2): void {
+    const res = this.inventory.unequipSpellSlot(slot);
+    if (!res.ok) {
+      if (res.reason) this.showToast(res.reason, 1.6);
+      return;
+    }
+    this.audio.playLogPickup();
+    this.notifyInventory();
+    this.showToast(`Removed ${res.name}`, 1.4);
+    this.saveActiveWorld();
     this.emitHud();
   }
 
@@ -506,12 +765,22 @@ export class TerrainEngine {
         ? `Crafted ${res.recipe.outputCount} ${res.recipe.name}`
         : `Crafted ${res.recipe.name}`;
     this.showToast(label, 2.2);
+    this.saveActiveWorld();
     this.emitHud();
   }
 
   private syncCombatStats(): void {
     const stats = this.skills.getCombatStats();
-    this.interaction.setShockConfig(stats.shockDamage, stats.shockChainEnabled);
+    const hand = this.inventory.getMainHand();
+    const staffScale =
+      hand.kind === 'tool' && hand.id === 'magic_staff'
+        ? 1.0
+        : hand.kind === 'tool' && hand.id === 'ruin_staff'
+          ? 0.5
+          : 0.2;
+    // Bare-hand Shock is 20%, Guardian Staff is 50%, Magic Staff is 100%
+    const shockDmg = Math.max(1, Math.round(stats.shockDamage * staffScale));
+    this.interaction.setShockConfig(shockDmg, stats.shockChainEnabled);
   }
 
   private awardXp(amount: number, toast?: string): void {
@@ -615,6 +884,7 @@ export class TerrainEngine {
     }
     this.chunkManager.update(this.player.globalX, this.player.globalZ);
     this.audio.playCrystalChime();
+    this.saveActiveWorld();
     this.showToast('Defeated · Returned to spawn (50% HP)', 2.8);
   }
 
@@ -628,6 +898,19 @@ export class TerrainEngine {
     this.logToastText = text;
     this.logToastTimer = duration;
     this.emitHud();
+  }
+
+  private applyCombatDamageWithArmor(amount: number): void {
+    const defPct = this.inventory.getTotalArmorDefense();
+    const mitigated = defPct > 0 ? Math.max(1, amount * (1 - defPct / 100)) : amount;
+    if (defPct > 0) {
+      const broken = this.inventory.damageEquippedArmor(1);
+      this.notifyInventory();
+      if (broken.length > 0) {
+        this.showToast(`${broken[0]} broke!`, 2.0);
+      }
+    }
+    this.takeDamage(mitigated);
   }
 
   private handleIncomingPlayerDamage(
@@ -646,7 +929,7 @@ export class TerrainEngine {
         this.shieldBreakLock = 0.7;
         this.shieldVisual.triggerShatter();
         this.audio.playShieldBreak();
-        this.takeDamage(amount);
+        this.applyCombatDamageWithArmor(amount);
         if (slowDuration && slowDuration > 0) {
           this.player.applySlow(slowDuration, slowMult ?? 0.55);
         }
@@ -678,7 +961,7 @@ export class TerrainEngine {
       this.emitHud();
       return 'blocked';
     }
-    this.takeDamage(amount);
+    this.applyCombatDamageWithArmor(amount);
     if (slowDuration && slowDuration > 0) {
       this.player.applySlow(slowDuration, slowMult ?? 0.55);
     }
@@ -736,7 +1019,7 @@ export class TerrainEngine {
         return;
       }
       this.heal(20);
-      this.inventory.hunger = Math.max(0, this.inventory.hunger - 12);
+      this.inventory.hunger = Math.max(0, this.inventory.hunger - 6);
       this.notifyInventory();
       const sp = this.chambers.getBedSpawnPoint(t.ruinId);
       if (sp) this.customSpawn = sp;
@@ -748,23 +1031,45 @@ export class TerrainEngine {
       this.isNight = tod.isNight;
       this.timePhase = tod.phase;
       this.audio.playBedRest();
+      this.saveActiveWorld();
       this.showToast('Morning · +20 HP · Spawn set', 2.6);
     } else if (t.kind === 'chest') {
       if (this.chambers.openChest(t.ruinId)) {
-        const addedShards = this.inventory.addItem('stone_shard', 2);
-        const addedApples = this.inventory.addItem('fruit_apple', 2);
+        const parts: string[] = [];
+        const addAndLog = (id: ItemId, qty: number, label: string) => {
+          const added = this.inventory.addItem(id, qty);
+          if (added > 0) parts.push(`+${added} ${label}`);
+        };
+        if (t.ruinId === this.spawnRuinId) {
+          addAndLog('magic_crystal', 1, 'Magic Crystal');
+          addAndLog('stone_shard', 2, 'stone shards');
+          addAndLog('fruit_apple', 2, 'apples');
+          addAndLog('rune_shock', 1, 'Shock Rune');
+        } else {
+          const pool: Array<{ spell: ItemId; rune: ItemId; label: string; rLabel: string }> = [
+            { spell: 'spell_shock', rune: 'rune_shock', label: 'Storm Spell', rLabel: 'Shock Runes' },
+            { spell: 'spell_frost', rune: 'rune_frost', label: 'Frost Lance', rLabel: 'Frost Runes' },
+            { spell: 'spell_fireball', rune: 'rune_flame', label: 'Ember Orb', rLabel: 'Flame Runes' },
+            { spell: 'spell_quake', rune: 'rune_earth', label: 'Earth Pulse', rLabel: 'Earth Runes' },
+          ];
+          const pick = pool[Math.abs(t.ruinId) % pool.length];
+          addAndLog('magic_crystal', 1, 'Magic Crystal');
+          addAndLog(pick.spell, 1, pick.label);
+          addAndLog(pick.rune, 2, pick.rLabel);
+        }
         this.notifyInventory();
         this.audio.playChestOpen();
-        const parts: string[] = [];
-        if (addedShards > 0) parts.push(`+${addedShards} stone shards`);
-        if (addedApples > 0) parts.push(`+${addedApples} apples`);
-        this.showToast(parts.length > 0 ? `Chest · ${parts.join(', ')}` : 'Chest opened', 2.6);
+        this.showToast(parts.length > 0 ? `Chest · ${parts.join(', ')}` : 'Chest opened', 2.8);
         this.emitHud();
       }
     } else if (t.kind === 'crafting') {
       this.audio.playCrystalChime();
       this.notifyInventory();
       this.setMode('crafting');
+    } else if (t.kind === 'spellcraft') {
+      this.audio.playCrystalChime();
+      this.notifyInventory();
+      this.setMode('spellcraft');
     } else if (t.kind === 'crystal') {
       const unlockedShield = this.skills.touchCrystal();
       this.syncCombatStats();
@@ -809,6 +1114,10 @@ export class TerrainEngine {
     this.player.setTouchBlock(active);
   }
 
+  public setTouchCrouch(active: boolean): void {
+    this.player.setTouchCrouch(active);
+  }
+
   public isMuted(): boolean {
     return this.audio.isMuted;
   }
@@ -820,8 +1129,192 @@ export class TerrainEngine {
     return next;
   }
 
+  private getCurrentBiomeLabel(): string {
+    const entries: Array<[string, number]> = [
+      ['Forest', this._biomeWForest],
+      ['Desert', this._biomeWDesert],
+      ['Mountain', this._biomeWMountain],
+      ['Snow', this._biomeWSnow],
+    ];
+    let best = entries[0];
+    for (let i = 1; i < entries.length; i++) {
+      if (entries[i][1] > best[1]) best = entries[i];
+    }
+    return best[0];
+  }
+
+  public saveActiveWorld(): SavedWorld | null {
+    if (!this.activeWorld) return null;
+    const saved: SavedWorld = {
+      ...this.activeWorld,
+      lastPlayedAt: Date.now(),
+      playTimeSec: Math.round(this.worldPlayTime),
+      clockText: this.formatClockText(this.timeOfDay),
+      biomeLabel: this.getCurrentBiomeLabel(),
+      life: Math.round(this.life),
+      maxLife: MAX_LIFE,
+      mana: Math.round(this.mana),
+      hunger: Math.round(this.inventory.hunger),
+      timeOfDay: this.timeOfDay,
+      playerX: this.player.globalX,
+      playerY: this.player.getFeetY(),
+      playerZ: this.player.globalZ,
+      playerYaw: this.player.yaw,
+      undergroundFactor: this.undergroundFactor,
+      customSpawn: this.customSpawn ? { ...this.customSpawn } : null,
+      defeatedRuinIds: this.guardians.getDefeatedRuinIds(),
+      inventory: {
+        slots: this.inventory.slots.map((s) => (s ? { ...s } : null)),
+        armor: {
+          head: this.inventory.armor.head ? { ...this.inventory.armor.head } : null,
+          chest: this.inventory.armor.chest ? { ...this.inventory.armor.chest } : null,
+          hands: this.inventory.armor.hands ? { ...this.inventory.armor.hands } : null,
+          legs: this.inventory.armor.legs ? { ...this.inventory.armor.legs } : null,
+          boots: this.inventory.armor.boots ? { ...this.inventory.armor.boots } : null,
+        },
+        spellSlots: this.inventory.spellSlots.map((s) => (s ? { ...s } : null)),
+        activeSpellSlot: this.inventory.activeSpellSlot,
+        holdingLog: this.inventory.holdingLog,
+        equippedSlot: this.inventory.equippedSlot,
+        hunger: this.inventory.hunger,
+      },
+      hasPlayerState: true,
+    };
+    this.activeWorld = saved;
+    upsertSavedWorld(saved);
+    return saved;
+  }
+
+  public loadWorld(world: SavedWorld): void {
+    this.activeWorld = { ...world };
+    this.worldPlayTime = world.playTimeSec || 0;
+    this.autoSaveTimer = 0;
+
+    this.applySeedInternal(world.seed);
+
+    if (world.hasPlayerState) {
+      this.life = Math.max(1, Math.min(MAX_LIFE, world.life));
+      this.mana = Math.max(0, Math.min(MAX_MANA, world.mana));
+      this.manaExhausted = false;
+      this.manaRegenCooldown = 0;
+      this.timeOfDay = typeof world.timeOfDay === 'number' ? world.timeOfDay : 14.5 / 24;
+      this.undergroundFactor = Math.max(0, Math.min(1, world.undergroundFactor || 0));
+      this.customSpawn = world.customSpawn ? { ...world.customSpawn } : null;
+
+      if (world.inventory) {
+        const savedSlots = world.inventory.slots;
+        for (let i = 0; i < INVENTORY_SLOT_COUNT; i++) {
+          const s = savedSlots?.[i] as InventorySlot | null | undefined;
+          this.inventory.slots[i] = s && ITEM_DEFS[s.id] ? { ...s } : null;
+        }
+        const savedArmor = world.inventory.armor;
+        for (const key of ARMOR_SLOT_KEYS) {
+          const piece = savedArmor?.[key];
+          this.inventory.armor[key] = piece && ITEM_DEFS[piece.id] ? { ...piece } : null;
+        }
+        const savedSpells = world.inventory.spellSlots;
+        for (let i = 0; i < SPELL_SLOT_COUNT; i++) {
+          const sp = savedSpells?.[i] as InventorySlot | null | undefined;
+          this.inventory.spellSlots[i] = sp && ITEM_DEFS[sp.id] ? { ...sp } : null;
+        }
+        const activeSp = world.inventory.activeSpellSlot;
+        this.inventory.activeSpellSlot = activeSp === 1 || activeSp === 2 ? activeSp : 0;
+        this.inventory.holdingLog = Boolean(world.inventory.holdingLog);
+        const eq = world.inventory.equippedSlot;
+        this.inventory.equippedSlot =
+          typeof eq === 'number' && eq >= 0 && eq < INVENTORY_SLOT_COUNT && this.inventory.slots[eq]
+            ? eq
+            : null;
+        this.inventory.hunger = Math.max(
+          0,
+          Math.min(MAX_HUNGER, typeof world.inventory.hunger === 'number' ? world.inventory.hunger : world.hunger),
+        );
+      } else {
+        this.inventory.hunger = Math.max(0, Math.min(MAX_HUNGER, world.hunger));
+      }
+      this.notifyInventory();
+
+      const tod = this.rig.updateTimeOfDay(this.timeOfDay, this.undergroundFactor);
+      this.isNight = tod.isNight;
+      this.timePhase = tod.phase;
+
+      this.rebaseToWorld(world.playerX, world.playerZ);
+      const ruinFloor = this.ruins.getSupportFloorY(world.playerX, world.playerZ, world.playerY);
+      const floorOverride =
+        this.undergroundFactor >= 0.35 ? world.playerY : (ruinFloor ?? undefined);
+      this.player.teleport(
+        world.playerX,
+        world.playerZ,
+        this.seedHash,
+        world.playerYaw,
+        -0.04,
+        floorOverride,
+      );
+    } else {
+      this.life = MAX_LIFE;
+      this.mana = MAX_MANA;
+      this.manaExhausted = false;
+      this.manaRegenCooldown = 0;
+    }
+
+    const bw = sampleBiomes(
+      this.player.globalX,
+      this.player.globalZ,
+      this.player.groundY,
+      sampleSlope(this.player.globalX, this.player.globalZ, this.seedHash, 4),
+      this.seedHash,
+    );
+    this._biomeWForest = bw.forest;
+    this._biomeWDesert = bw.desert;
+    this._biomeWMountain = bw.mountain;
+    this._biomeWSnow = bw.snow;
+
+    if (world.defeatedRuinIds && world.defeatedRuinIds.length > 0) {
+      this.guardians.setDefeatedRuinIds(world.defeatedRuinIds);
+      const defeatedSet = new Set(world.defeatedRuinIds);
+      for (let i = 0; i < world.defeatedRuinIds.length; i++) {
+        this.ruins.unlockRuin(world.defeatedRuinIds[i]);
+      }
+      const spawnRuin = getSpawnMagicRuin(this.seedHash);
+      if (spawnRuin && defeatedSet.has(spawnRuin.id)) {
+        this.chambers.unlockChamber(spawnRuin, this.chunkManager.originX, this.chunkManager.originZ);
+      }
+      const nearbyDefeated = getMagicRuinsNearBounds(
+        this.player.globalX - 360,
+        this.player.globalX + 360,
+        this.player.globalZ - 360,
+        this.player.globalZ + 360,
+        this.seedHash,
+      );
+      for (let i = 0; i < nearbyDefeated.length; i++) {
+        if (defeatedSet.has(nearbyDefeated[i].id)) {
+          this.chambers.unlockChamber(
+            nearbyDefeated[i],
+            this.chunkManager.originX,
+            this.chunkManager.originZ,
+          );
+        }
+      }
+    }
+
+    this.chunkManager.update(this.player.globalX, this.player.globalZ);
+    this.saveActiveWorld();
+    this.setMode('playing', true);
+  }
+
   public setMode(nextMode: GameMode, requestLock = false): void {
+    const prevMode = this.mode;
+    if (prevMode === 'playing' && (nextMode === 'paused' || nextMode === 'title')) {
+      this.saveActiveWorld();
+    }
+
     this.mode = nextMode;
+    if (nextMode === 'title' || nextMode === 'worlds') {
+      this.menuBackdropActive = true;
+    } else if (nextMode !== 'controls') {
+      this.menuBackdropActive = false;
+    }
+
     this.callbacks.onModeChange(nextMode);
 
     if (nextMode === 'playing') {
@@ -838,7 +1331,7 @@ export class TerrainEngine {
       this.blockHeldTime = 0;
       this.shieldVisual.update(0.016, this.elapsed, false, this.skills.hasSkill('shield_t3'));
       this.audio.setLightningActive(false, this.elapsed);
-      if (nextMode === 'title') {
+      if (this.menuBackdropActive) {
         this.wizardHands.root.visible = false;
         this.player.exitPointerLock();
       } else {
@@ -893,6 +1386,7 @@ export class TerrainEngine {
     this.spawnZ = spawnRuin.spawnPlayerZ;
     this.spawnYaw = spawnRuin.spawnPlayerYaw;
     this.spawnPlatformY = spawnRuin.platformY;
+    this.spawnRuinId = spawnRuin.id;
     this.customSpawn = null;
     this.activeInteract = null;
     this.nearbyFruit = null;
@@ -919,11 +1413,17 @@ export class TerrainEngine {
     this.syncCombatStats();
     this.rig.setRuinHoles([]);
     this.interaction.resetSeed(this.seedHash);
+    this.staffSpells.resetSeed(this.seedHash);
     this.guardians.resetSeed(this.seedHash);
     this.animals.resetSeed(this.seedHash);
     this.animals.setSafeZone(this.ruinCenterX, this.ruinCenterZ);
+    this.goblins.resetSeed(this.seedHash);
+    this.goblins.setSafeZone(this.ruinCenterX, this.ruinCenterZ);
+    this.elementals.resetSeed(this.seedHash);
+    this.elementals.setSafeZone(this.ruinCenterX, this.ruinCenterZ);
     this.dispersers.resetSeed(this.seedHash);
     this.dispersers.setSafeZone(this.ruinCenterX, this.ruinCenterZ);
+    this.lootDrops.resetSeed(this.seedHash);
     this.callbacks.onSkillUpdate?.(this.skills.getSnapshot(), false);
     this.player.teleport(this.spawnX, this.spawnZ, this.seedHash, this.spawnYaw, -0.06);
     this.ruins.update(this.elapsed, this.ruinCenterX, this.ruinCenterZ, originX, originZ);
@@ -1054,19 +1554,93 @@ export class TerrainEngine {
 
     const hand = this.inventory.getMainHand();
     this.toolSwingCooldown = Math.max(0, this.toolSwingCooldown - dt);
+    this.staffCastCooldown = Math.max(0, this.staffCastCooldown - dt);
     this.logHandsToastCooldown = Math.max(0, this.logHandsToastCooldown - dt);
 
-    // If holding a Wood Log or Flint Tool in main hand, Left-click/Action swings/uses it instead of Shock Spell
+    // If holding a Wood Log, Melee Tool, or Magic Staff in main hand
     if (hand.kind === 'log') {
       this.isCasting = false;
       if (wantsCast && !this.isBlocking && this.logHandsToastCooldown <= 0) {
         this.logHandsToastCooldown = 2.0;
         this.showToast('Carrying Wood Log · press G to drop', 1.6);
       }
-    } else if (hand.kind === 'tool') {
+    } else if (hand.kind === 'tool' && (hand.id === 'magic_staff' || hand.id === 'ruin_staff')) {
+      const staffDmgMult = hand.id === 'ruin_staff' ? 0.5 : 1.0;
+      const activeSpell = this.inventory.getActiveSpell();
+      const isProjectileSpell =
+        activeSpell === 'spell_frost' ||
+        activeSpell === 'spell_fireball' ||
+        activeSpell === 'spell_quake';
+
+      if (isProjectileSpell) {
+        this.isCasting = false;
+        const spec = STAFF_SPELL_SPECS[activeSpell];
+        if (wantsCast && !this.isBlocking && !this.manaExhausted && this.staffCastCooldown <= 0) {
+          if (this.mana >= spec.manaCost) {
+            this.mana = Math.max(0, this.mana - spec.manaCost);
+            this.manaRegenCooldown = MANA_REGEN_DELAY;
+            this.staffCastCooldown = spec.cooldown;
+            this.wizardHands.triggerToolSwing();
+            this.rig.camera.getWorldDirection(this._camForward);
+            const sx = this.player.globalX + this._camForward.x * 0.85;
+            const sy = this.player.globalY - 0.14 + this._camForward.y * 0.85;
+            const sz = this.player.globalZ + this._camForward.z * 0.85;
+            this.staffSpells.castProjectile(
+              activeSpell,
+              sx,
+              sy,
+              sz,
+              this._camForward.x,
+              this._camForward.y,
+              this._camForward.z,
+              this.chunkManager.originX,
+              this.chunkManager.originZ,
+              staffDmgMult,
+            );
+            this.audio.playCrystalChime();
+            const wear = this.inventory.damageEquippedTool(1);
+            this.notifyInventory();
+            if (wear?.broke) {
+              this.audio.playStoneBreak(0.6);
+              this.showToast(`${wear.name} broke!`, 2.0);
+            }
+            if (this.mana <= 0) {
+              this.manaExhausted = true;
+              this.audio.playManaFizzle();
+            }
+            this.emitHud();
+          } else {
+            this.staffCastCooldown = 0.35;
+            this.audio.playManaFizzle();
+          }
+        }
+      } else if (wantsCast && !this.isBlocking && !this.manaExhausted && this.mana > 0.1) {
+        // Default or Storm Staff Spell: 100% power on Magic Staff, 50% on Guardian Staff + durability wear
+        this.isCasting = true;
+        this.mana = Math.max(0, this.mana - stats.shockManaDrainPerSec * dt);
+        this.manaRegenCooldown = MANA_REGEN_DELAY;
+        if (this.pulseCooldown <= 0) {
+          shouldTriggerPulse = true;
+          this.pulseCooldown = CAST_PULSE_INTERVAL;
+          const wear = this.inventory.damageEquippedTool(1);
+          this.notifyInventory();
+          if (wear?.broke) {
+            this.audio.playStoneBreak(0.6);
+            this.showToast(`${wear.name} broke!`, 2.0);
+          }
+        }
+        if (this.mana <= 0) {
+          this.manaExhausted = true;
+          this.isCasting = false;
+          this.audio.playManaFizzle();
+        }
+      } else {
+        this.isCasting = false;
+      }
+    } else if (hand.kind === 'tool' && hand.id !== 'magic_staff' && hand.id !== 'ruin_staff') {
       this.isCasting = false;
       if (wantsCast && !this.isBlocking && this.toolSwingCooldown <= 0) {
-        this.toolSwingCooldown = hand.id === 'flint_knife' ? 0.28 : 0.42;
+        this.toolSwingCooldown = hand.id === 'flint_knife' ? 0.28 : hand.id === 'wooden_spear' ? 0.34 : 0.42;
         this.wizardHands.triggerToolSwing();
         const res = this.interaction.swingToolAtCrosshair(
           hand.id,
@@ -1116,9 +1690,9 @@ export class TerrainEngine {
       }
     }
 
-    // Gentle hunger drain while actively exploring
+    // Reduced hunger drain rate while actively exploring
     if (this.mode === 'playing') {
-      const drain = this.player.sprinting ? 1.05 : this.player.isMoving ? 0.58 : 0.34;
+      const drain = this.player.sprinting ? 0.42 : this.player.isMoving ? 0.22 : 0.12;
       this.inventory.hunger = Math.max(0, this.inventory.hunger - drain * dt);
       if (this.inventory.hunger <= 0) {
         this.takeDamage(1.6 * dt);
@@ -1189,6 +1763,7 @@ export class TerrainEngine {
       isCasting: this.isCasting || this.lightning.isPulseVisible,
       manaExhausted: this.manaExhausted,
       sprinting: this.player.sprinting,
+      crouching: this.player.crouching,
       inWater: this.player.inWater,
       pointerLocked: this.player.pointerLocked,
       logToastSeq: this.logToastSeq,
@@ -1212,6 +1787,11 @@ export class TerrainEngine {
         hand.kind === 'tool' ? (hand.durability / Math.max(1, hand.maxDurability)) * 100 : null,
       bagUsedSlots: usedSlots,
       bagTotalSlots: INVENTORY_SLOT_COUNT,
+      holdingStaff: hand.kind === 'tool' && (hand.id === 'magic_staff' || hand.id === 'ruin_staff'),
+      activeSpellSlot: this.inventory.activeSpellSlot,
+      activeSpellName: this.inventory.getActiveSpell()
+        ? ITEM_DEFS[this.inventory.getActiveSpell()!].name
+        : 'Storm (Default)',
     });
   }
 
@@ -1248,7 +1828,9 @@ export class TerrainEngine {
     const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
     this.elapsed += dt;
 
-    if (this.mode === 'title') {
+    const useMenuCamera = this.menuBackdropActive;
+
+    if (useMenuCamera) {
       this.updateTitleCamera(dt);
       this.lightning.update(dt, this.elapsed, this.rig.camera, this._leftPalm, this._rightPalm, this._targetPt);
     } else if (this.mode === 'playing') {
@@ -1406,6 +1988,7 @@ export class TerrainEngine {
         this._rightPalm,
         this._targetPt,
       );
+      this.staffSpells.update(dt, this.chunkManager.originX, this.chunkManager.originZ);
 
       const lx = this.player.globalX - this.chunkManager.originX;
       const lz = this.player.globalZ - this.chunkManager.originZ;
@@ -1433,24 +2016,24 @@ export class TerrainEngine {
       dt,
       this.elapsed,
       this.rig.camera,
-      this.mode === 'title' ? this.spawnX : this.player.globalX,
-      this.mode === 'title' ? this.spawnZ : this.player.globalZ,
+      useMenuCamera ? this.spawnX : this.player.globalX,
+      useMenuCamera ? this.spawnZ : this.player.globalZ,
       this.chunkManager.originX,
       this.chunkManager.originZ,
     );
 
     this.rocks.update(
       this.rig.camera,
-      this.mode === 'title' ? this.spawnX : this.player.globalX,
-      this.mode === 'title' ? this.spawnZ : this.player.globalZ,
+      useMenuCamera ? this.spawnX : this.player.globalX,
+      useMenuCamera ? this.spawnZ : this.player.globalZ,
       this.chunkManager.originX,
       this.chunkManager.originZ,
     );
 
     this.ruins.update(
       this.elapsed,
-      this.mode === 'title' ? this.ruinCenterX : this.player.globalX,
-      this.mode === 'title' ? this.ruinCenterZ : this.player.globalZ,
+      useMenuCamera ? this.ruinCenterX : this.player.globalX,
+      useMenuCamera ? this.ruinCenterZ : this.player.globalZ,
       this.chunkManager.originX,
       this.chunkManager.originZ,
       dt,
@@ -1463,9 +2046,15 @@ export class TerrainEngine {
       this.chunkManager.originZ,
     );
 
-    // Flow day/night cycle while actively playing (240 s = 1 full 24h in-game day)
+    // Flow day/night cycle and autosave active world while playing (720 s = 12-min full 24h in-game day)
     if (this.mode === 'playing') {
-      this.timeOfDay = (this.timeOfDay + dt / 240) % 1;
+      this.timeOfDay = (this.timeOfDay + dt / DAY_CYCLE_DURATION_SEC) % 1;
+      this.worldPlayTime += dt;
+      this.autoSaveTimer += dt;
+      if (this.autoSaveTimer >= 10) {
+        this.autoSaveTimer = 0;
+        this.saveActiveWorld();
+      }
     }
 
     // Smooth day/night lighting + subterranean secret room fog/bloom transition
@@ -1480,19 +2069,20 @@ export class TerrainEngine {
       dt,
       this.elapsed,
       this.rig.camera,
-      this.mode === 'title' ? this.ruinCenterX + 100 : this.player.globalX,
+      useMenuCamera ? this.ruinCenterX + 100 : this.player.globalX,
       this.player.globalY,
-      this.mode === 'title' ? this.ruinCenterZ + 100 : this.player.globalZ,
+      useMenuCamera ? this.ruinCenterZ + 100 : this.player.globalZ,
       this.chunkManager.originX,
       this.chunkManager.originZ,
       surfaceCombatActive,
+      this.player.crouching,
     );
 
     this.ecosystem.update(
       dt,
       this.elapsed,
-      this.mode === 'title' ? this.spawnX : this.player.globalX,
-      this.mode === 'title' ? this.spawnZ : this.player.globalZ,
+      useMenuCamera ? this.spawnX : this.player.globalX,
+      useMenuCamera ? this.spawnZ : this.player.globalZ,
       this.chunkManager.originX,
       this.chunkManager.originZ,
       ug,
@@ -1501,8 +2091,8 @@ export class TerrainEngine {
     this.dispersers.update(
       dt,
       this.elapsed,
-      this.mode === 'title' ? this.spawnX : this.player.globalX,
-      this.mode === 'title' ? this.spawnZ : this.player.globalZ,
+      useMenuCamera ? this.spawnX : this.player.globalX,
+      useMenuCamera ? this.spawnZ : this.player.globalZ,
       this.chunkManager.originX,
       this.chunkManager.originZ,
       ug,
@@ -1513,15 +2103,56 @@ export class TerrainEngine {
       dt,
       this.elapsed,
       this.rig.camera,
-      this.mode === 'title' ? this.spawnX : this.player.globalX,
+      useMenuCamera ? this.spawnX : this.player.globalX,
       this.player.globalY,
-      this.mode === 'title' ? this.spawnZ : this.player.globalZ,
+      useMenuCamera ? this.spawnZ : this.player.globalZ,
       this.player.sprinting,
       this.chunkManager.originX,
       this.chunkManager.originZ,
       surfaceCombatActive,
       this.isNight,
       (out) => this.interaction.getActiveFires(out),
+      this.player.crouching,
+    );
+
+    this.goblins.update(
+      dt,
+      this.elapsed,
+      this.rig.camera,
+      useMenuCamera ? this.spawnX : this.player.globalX,
+      this.player.globalY,
+      useMenuCamera ? this.spawnZ : this.player.globalZ,
+      this.chunkManager.originX,
+      this.chunkManager.originZ,
+      surfaceCombatActive,
+      this.isNight,
+      this.timePhase,
+      this.player.crouching,
+    );
+
+    this.elementals.update(
+      dt,
+      this.elapsed,
+      this.rig.camera,
+      useMenuCamera ? this.spawnX : this.player.globalX,
+      this.player.globalY,
+      useMenuCamera ? this.spawnZ : this.player.globalZ,
+      this.chunkManager.originX,
+      this.chunkManager.originZ,
+      surfaceCombatActive,
+      this.player.crouching,
+    );
+
+    this.lootDrops.update(
+      dt,
+      this.elapsed,
+      this.player.globalX,
+      this.player.globalY,
+      this.player.globalZ,
+      this.chunkManager.originX,
+      this.chunkManager.originZ,
+      ug,
+      this.mode === 'playing',
     );
 
     this.interaction.update(
@@ -1549,9 +2180,9 @@ export class TerrainEngine {
     if (this.audioTimer >= 0.25) {
       this.audioTimer = 0;
       this.audio.updateAmbience(this.player.groundY, this.player.inWater);
-      const bx = this.mode === 'title' ? this.spawnX : this.player.globalX;
-      const bz = this.mode === 'title' ? this.spawnZ : this.player.globalZ;
-      const by = this.mode === 'title' ? sampleTerrainFull(bx, bz, this.seedHash).height : this.player.groundY;
+      const bx = useMenuCamera ? this.spawnX : this.player.globalX;
+      const bz = useMenuCamera ? this.spawnZ : this.player.globalZ;
+      const by = useMenuCamera ? sampleTerrainFull(bx, bz, this.seedHash).height : this.player.groundY;
       const bw = sampleBiomes(bx, bz, by, sampleSlope(bx, bz, this.seedHash, 4), this.seedHash);
       this._biomeWForest = bw.forest;
       this._biomeWDesert = bw.desert;
@@ -1583,18 +2214,24 @@ export class TerrainEngine {
   };
 
   public dispose(): void {
+    this.saveActiveWorld();
     this.disposed = true;
     cancelAnimationFrame(this.rafId);
     window.clearTimeout(this.rafId);
+    window.removeEventListener('beforeunload', this.onBeforeUnloadHandler);
     this.resizeObserver.disconnect();
     this.rig.renderer.domElement.removeEventListener('webglcontextlost', this.onContextLostHandler);
     this.rig.renderer.domElement.removeEventListener('webglcontextrestored', this.onContextRestoredHandler);
     this.player.detach();
     this.shieldVisual.dispose();
     this.lightning.dispose();
+    this.staffSpells.dispose();
     this.wizardHands.dispose();
+    this.lootDrops.dispose();
     this.dispersers.dispose();
     this.animals.dispose();
+    this.goblins.dispose();
+    this.elementals.dispose();
     this.guardians.dispose();
     this.interaction.dispose();
     this.chambers.dispose();

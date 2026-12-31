@@ -5,9 +5,11 @@ import { ChamberFloorResult } from './structures/secretChamber';
 import { LakeBasin, SEA_LEVEL, SolidCollider } from './types';
 
 export const EYE_HEIGHT = 1.7;
+export const CROUCH_EYE_HEIGHT = 1.08;
 export const PLAYER_RADIUS = 0.42;
 
 const WALK_SPEED = 8.4;
+const CROUCH_SPEED_MULT = 0.52;
 const SPRINT_SPEED = 18.8;
 const SWIM_SPEED = 5.6;
 const JUMP_VELOCITY = 8.2;
@@ -108,6 +110,7 @@ export class PlayerController {
   public waterY: number | null = null;
   public inWater = false;
   public sprinting = false;
+  public crouching = false;
   public isMoving = false;
   public isGrounded = true;
   public isSliding = false;
@@ -136,6 +139,9 @@ export class PlayerController {
   private readonly keys = new Set<string>();
   private touchMoveX = 0;
   private touchMoveZ = 0;
+  private currentEyeHeight = EYE_HEIGHT;
+  private touchCrouch = false;
+  private crouchToggled = false;
   private touchSprint = false;
   private touchJumpHeld = false;
   private touchAction = false;
@@ -191,9 +197,33 @@ export class PlayerController {
     this.touchBlock = active;
   }
 
+  public setTouchCrouch(active: boolean): void {
+    this.touchCrouch = active;
+    this.crouching = this.crouchToggled || this.touchCrouch;
+  }
+
+  public toggleCrouch(): void {
+    this.crouchToggled = !this.crouchToggled;
+    this.crouching = this.crouchToggled || this.touchCrouch;
+  }
+
+  public getFeetY(): number {
+    return this.globalY - this.currentEyeHeight;
+  }
+
   public applySlow(duration: number, mult = 0.55): void {
     this.slowTimer = Math.max(this.slowTimer, duration);
     this.slowMult = Math.min(this.slowMult, mult);
+  }
+
+  public applyKnockback(dirX: number, dirZ: number, strength: number, lift = 5.2): void {
+    const len = Math.hypot(dirX, dirZ) || 1;
+    this.slideVelX += (dirX / len) * strength;
+    this.slideVelZ += (dirZ / len) * strength;
+    if (this.isGrounded && lift > 0) {
+      this.verticalVel = Math.max(this.verticalVel, lift);
+      this.isGrounded = false;
+    }
   }
 
   public attach(domElement: HTMLElement): void {
@@ -237,6 +267,7 @@ export class PlayerController {
       this.dragging = false;
       this.rightMouseHeld = false;
       this.touchSprint = false;
+      this.touchCrouch = false;
       this.touchJumpHeld = false;
       this.touchAction = false;
       this.touchBlock = false;
@@ -245,6 +276,7 @@ export class PlayerController {
       this.touchLookId = null;
       this.jumpBufferTimer = 0;
       this.sprinting = false;
+      this.crouching = this.crouchToggled;
       this.isMoving = false;
       this.wantsCast = false;
       this.wantsBlock = false;
@@ -292,7 +324,10 @@ export class PlayerController {
       overrideFloorY === undefined &&
       sample.waterLevel !== null &&
       sample.height < sample.waterLevel - 0.15;
-    this.globalY = surfaceY + EYE_HEIGHT;
+    this.crouchToggled = false;
+    this.crouching = this.touchCrouch;
+    this.currentEyeHeight = this.crouching ? CROUCH_EYE_HEIGHT : EYE_HEIGHT;
+    this.globalY = surfaceY + this.currentEyeHeight;
     this.verticalVel = 0;
     this.slideVelX = 0;
     this.slideVelZ = 0;
@@ -344,9 +379,15 @@ export class PlayerController {
 
     const hasMoveInput = Math.abs(forwardInput) > 0.01 || Math.abs(strafeInput) > 0.01;
     this.isMoving = hasMoveInput;
+    this.crouching = this.crouchToggled || this.touchCrouch;
+    const prevEyeHeight = this.currentEyeHeight;
+    const targetEyeHeight = this.crouching ? CROUCH_EYE_HEIGHT : EYE_HEIGHT;
+    this.currentEyeHeight = THREE.MathUtils.damp(this.currentEyeHeight, targetEyeHeight, 10, dt);
+    this.globalY += this.currentEyeHeight - prevEyeHeight;
+
     const sprintHeld =
       this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || this.touchSprint;
-    this.sprinting = hasMoveInput && sprintHeld;
+    this.sprinting = hasMoveInput && sprintHeld && !this.crouching;
 
     // Right-click OR Touch Action button channels the wizard's lightning attack
     this.wantsCast = this.rightMouseHeld || this.touchAction;
@@ -371,7 +412,7 @@ export class PlayerController {
       this._curSlope.waterLevel !== null && this._curSlope.height < curSurfaceWater - 1.15
         ? curSurfaceWater - 0.55
         : this._curSlope.height;
-    const feetY = this.globalY - EYE_HEIGHT;
+    const feetY = this.globalY - this.currentEyeHeight;
     const curChamber = getChamberFloor
       ? getChamberFloor(this.globalX, this.globalZ, feetY, PLAYER_RADIUS)
       : null;
@@ -404,7 +445,8 @@ export class PlayerController {
       : this.sprinting
         ? SPRINT_SPEED
         : WALK_SPEED;
-    const targetSpeed = baseSpeed * (this.slowTimer > 0 ? this.slowMult : 1.0);
+    const crouchMult = this.crouching ? CROUCH_SPEED_MULT : 1.0;
+    const targetSpeed = baseSpeed * crouchMult * (this.slowTimer > 0 ? this.slowMult : 1.0);
 
     let moveVx = 0;
     let moveVz = 0;
@@ -641,7 +683,7 @@ export class PlayerController {
     const steepUnderfoot =
       !onStone && !this.inWater && this._finalSlope.normalY < SLIDE_START_COS;
 
-    const targetEyeY = standingFloor + EYE_HEIGHT;
+    const targetEyeY = standingFloor + this.currentEyeHeight;
 
     // Advance jump buffer & coyote time for crisp jumping while running up slopes
     if (this.jumpBufferTimer > 0) {
@@ -714,23 +756,23 @@ export class PlayerController {
         const followRate = this.sprinting ? 16 : 12;
         this.globalY = THREE.MathUtils.damp(this.globalY, targetEyeY, followRate, dt);
       }
-      if (this.globalY < standingFloor + 0.95) {
-        this.globalY = standingFloor + 0.95;
+      if (this.globalY < standingFloor + 0.72) {
+        this.globalY = standingFloor + 0.72;
       }
     }
 
     // Subtle organic head bob & footstep trigger (only while grounded and not sliding)
     let bobOffset = 0;
     if (hasMoveInput && this.isGrounded && !this.isSliding) {
-      const freq = this.inWater ? 5.2 : this.sprinting ? 11.5 : 8.2;
-      const amp = this.inWater ? 0.05 : this.sprinting ? 0.09 : 0.05;
+      const freq = this.inWater ? 5.2 : this.sprinting ? 11.5 : this.crouching ? 5.8 : 8.2;
+      const amp = this.inWater ? 0.05 : this.sprinting ? 0.09 : this.crouching ? 0.024 : 0.05;
       this.walkBobPhase += dt * freq;
       bobOffset = Math.sin(this.walkBobPhase) * amp;
 
-      this.stepAccum += dt * (this.sprinting ? 2.8 : this.inWater ? 1.45 : 1.9);
+      this.stepAccum += dt * (this.sprinting ? 2.8 : this.inWater ? 1.45 : this.crouching ? 1.15 : 1.9);
       if (this.stepAccum >= 1) {
         this.stepAccum -= 1;
-        this.onFootstepCb?.(this.inWater, this.sprinting ? 1 : 0.55);
+        this.onFootstepCb?.(this.inWater, this.sprinting ? 1 : this.crouching ? 0.22 : 0.55);
       }
     } else {
       this.walkBobPhase = THREE.MathUtils.damp(this.walkBobPhase, 0, 8, dt);
@@ -782,6 +824,9 @@ export class PlayerController {
 
     if (e.code === 'Space' && !e.repeat && this.enabled) {
       this.jumpBufferTimer = JUMP_BUFFER_SEC;
+    }
+    if (e.code === 'KeyC' && !e.repeat && this.enabled) {
+      this.toggleCrouch();
     }
     this.keys.add(e.code);
   };

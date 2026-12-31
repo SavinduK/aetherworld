@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { ControlsModal } from './components/ControlsModal';
 import { CraftingModal } from './components/CraftingModal';
 import { HudOverlay } from './components/HudOverlay';
 import { InventoryModal } from './components/InventoryModal';
 import { PauseModal } from './components/PauseModal';
 import { SkillTreeModal } from './components/SkillTreeModal';
+import { SpellCraftModal } from './components/SpellCraftModal';
 import { TitleOverlay } from './components/TitleOverlay';
 import { TouchControls } from './components/TouchControls';
+import { WorldMenuModal } from './components/WorldMenuModal';
 import {
+  ArmorSlotKey,
   CraftingRecipe,
   INVENTORY_SLOT_COUNT,
   InventorySnapshot,
@@ -15,6 +19,12 @@ import {
 import { TerrainEngine } from './game/engine';
 import { OffHandSpell, SkillNodeId, SkillTreeSnapshot } from './game/skills/skillTree';
 import { GameHudState, GameMode } from './game/types';
+import {
+  createSavedWorld,
+  deleteSavedWorld,
+  listSavedWorlds,
+  SavedWorld,
+} from './game/worlds/worldStorage';
 
 const INITIAL_HUD: GameHudState = {
   life: 100,
@@ -24,6 +34,7 @@ const INITIAL_HUD: GameHudState = {
   isCasting: false,
   manaExhausted: false,
   sprinting: false,
+  crouching: false,
   inWater: false,
   pointerLocked: false,
   logToastSeq: 0,
@@ -46,16 +57,23 @@ const INITIAL_HUD: GameHudState = {
   heldToolDurPct: null,
   bagUsedSlots: 0,
   bagTotalSlots: INVENTORY_SLOT_COUNT,
+  holdingStaff: false,
+  activeSpellSlot: 0,
+  activeSpellName: 'Storm (Default)',
 };
 
 const INITIAL_INVENTORY: InventorySnapshot = {
   slots: new Array(INVENTORY_SLOT_COUNT).fill(null),
+  armor: { head: null, chest: null, hands: null, legs: null, boots: null },
+  armorDefense: 0,
+  spellSlots: [null, null, null],
+  activeSpellSlot: 0,
   holdingLog: false,
   equippedSlot: null,
   mainHand: { kind: 'none' },
   hunger: MAX_HUNGER,
   maxHunger: MAX_HUNGER,
-  counts: { stick: 0, stone_shard: 0, freeSlots: INVENTORY_SLOT_COUNT },
+  counts: { stick: 0, stone_shard: 0, hide: 0, magic_crystal: 0, freeSlots: INVENTORY_SLOT_COUNT },
 };
 
 const INITIAL_SKILLS: SkillTreeSnapshot = {
@@ -73,6 +91,8 @@ export default function App() {
   const engineRef = useRef<TerrainEngine | null>(null);
 
   const [mode, setMode] = useState<GameMode>('title');
+  const [worlds, setWorlds] = useState<SavedWorld[]>(() => listSavedWorlds());
+  const [controlsReturnTo, setControlsReturnTo] = useState<'title' | 'paused'>('title');
   const [hud, setHud] = useState<GameHudState>(INITIAL_HUD);
   const [skills, setSkills] = useState<SkillTreeSnapshot>(INITIAL_SKILLS);
   const [inventory, setInventory] = useState<InventorySnapshot>(INITIAL_INVENTORY);
@@ -107,9 +127,13 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (mode === 'title' && (e.code === 'Enter' || e.code === 'Space')) {
-        e.preventDefault();
-        engineRef.current?.startExploration();
+      if (e.code === 'Escape' && mode === 'worlds') {
+        engineRef.current?.setMode('title');
+        return;
+      }
+
+      if (e.code === 'Escape' && mode === 'controls') {
+        engineRef.current?.setMode(controlsReturnTo);
         return;
       }
 
@@ -118,7 +142,10 @@ export default function App() {
         return;
       }
 
-      if (e.code === 'Escape' && (mode === 'skilltree' || mode === 'inventory' || mode === 'crafting')) {
+      if (
+        e.code === 'Escape' &&
+        (mode === 'skilltree' || mode === 'inventory' || mode === 'crafting' || mode === 'spellcraft')
+      ) {
         setShieldJustUnlocked(false);
         engineRef.current?.resumeExploration();
         return;
@@ -137,6 +164,21 @@ export default function App() {
         }
       }
 
+      if (mode === 'playing' && !e.repeat) {
+        if (e.code === 'Digit1') {
+          engineRef.current?.selectSpellSlot(0);
+          return;
+        }
+        if (e.code === 'Digit2') {
+          engineRef.current?.selectSpellSlot(1);
+          return;
+        }
+        if (e.code === 'Digit3') {
+          engineRef.current?.selectSpellSlot(2);
+          return;
+        }
+      }
+
       if (e.code === 'KeyG' && !e.repeat && mode === 'playing') {
         engineRef.current?.dropHeldItem();
         return;
@@ -149,10 +191,49 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mode]);
+  }, [mode, controlsReturnTo]);
 
-  const handleStart = useCallback(() => {
-    engineRef.current?.startExploration();
+  const handleOpenWorlds = useCallback(() => {
+    setWorlds(listSavedWorlds());
+    engineRef.current?.setMode('worlds');
+  }, []);
+
+  const handleOpenControlsFromTitle = useCallback(() => {
+    setControlsReturnTo('title');
+    engineRef.current?.setMode('controls');
+  }, []);
+
+  const handleOpenControlsFromPause = useCallback(() => {
+    setControlsReturnTo('paused');
+    engineRef.current?.setMode('controls');
+  }, []);
+
+  const handleCloseControls = useCallback(() => {
+    engineRef.current?.setMode(controlsReturnTo);
+  }, [controlsReturnTo]);
+
+  const handleBackToTitle = useCallback(() => {
+    engineRef.current?.setMode('title');
+  }, []);
+
+  const handleCreateWorld = useCallback((name: string, seed: string) => {
+    const world = createSavedWorld(name, seed);
+    setWorlds(listSavedWorlds());
+    engineRef.current?.loadWorld(world);
+  }, []);
+
+  const handleLoadWorld = useCallback((world: SavedWorld) => {
+    engineRef.current?.loadWorld(world);
+  }, []);
+
+  const handleDeleteWorld = useCallback((worldId: string) => {
+    setWorlds(deleteSavedWorld(worldId));
+  }, []);
+
+  const handleMainMenu = useCallback(() => {
+    engineRef.current?.saveActiveWorld();
+    setWorlds(listSavedWorlds());
+    engineRef.current?.setMode('title');
   }, []);
 
   const handleResume = useCallback(() => {
@@ -197,6 +278,10 @@ export default function App() {
     engineRef.current?.setTouchBlock(active);
   }, []);
 
+  const handleTouchCrouch = useCallback((active: boolean) => {
+    engineRef.current?.setTouchCrouch(active);
+  }, []);
+
   const handleUnlockSkill = useCallback((id: SkillNodeId): boolean => {
     return engineRef.current?.unlockSkill(id) ?? false;
   }, []);
@@ -220,6 +305,26 @@ export default function App() {
 
   const handleEquipSlot = useCallback((idx: number) => {
     engineRef.current?.toggleEquipInventorySlot(idx);
+  }, []);
+
+  const handleEquipArmor = useCallback((idx: number) => {
+    engineRef.current?.equipArmorSlot(idx);
+  }, []);
+
+  const handleUnequipArmor = useCallback((part: ArmorSlotKey) => {
+    engineRef.current?.unequipArmorSlot(part);
+  }, []);
+
+  const handleSelectSpellSlot = useCallback((slot: 0 | 1 | 2) => {
+    engineRef.current?.selectSpellSlot(slot);
+  }, []);
+
+  const handleEquipSpell = useCallback((idx: number) => {
+    engineRef.current?.equipSpellSlot(idx);
+  }, []);
+
+  const handleUnequipSpell = useCallback((slot: 0 | 1 | 2) => {
+    engineRef.current?.unequipSpellSlot(slot);
   }, []);
 
   const handleDropSlotOne = useCallback((idx: number) => {
@@ -252,7 +357,21 @@ export default function App() {
         </div>
       )}
 
-      {mode === 'title' && <TitleOverlay onStart={handleStart} />}
+      {mode === 'title' && (
+        <TitleOverlay onPlay={handleOpenWorlds} onControls={handleOpenControlsFromTitle} />
+      )}
+
+      {mode === 'worlds' && (
+        <WorldMenuModal
+          worlds={worlds}
+          onCreateWorld={handleCreateWorld}
+          onLoadWorld={handleLoadWorld}
+          onDeleteWorld={handleDeleteWorld}
+          onBack={handleBackToTitle}
+        />
+      )}
+
+      {mode === 'controls' && <ControlsModal onBack={handleCloseControls} />}
 
       {mode === 'playing' && (
         <>
@@ -270,17 +389,24 @@ export default function App() {
             shieldUnlocked={hud.shieldUnlocked}
             offHandSpell={hud.offHandSpell}
             isBlocking={hud.isBlocking}
+            crouching={Boolean(hud.crouching)}
             onMoveChange={handleTouchMove}
             onSprintChange={handleTouchSprint}
             onJumpChange={handleTouchJump}
             onActionChange={handleTouchAction}
             onBlockChange={handleTouchBlock}
+            onCrouchChange={handleTouchCrouch}
           />
         </>
       )}
 
       {mode === 'paused' && (
-        <PauseModal onResume={handleResume} onResetSpawn={handleResetSpawn} />
+        <PauseModal
+          onResume={handleResume}
+          onControls={handleOpenControlsFromPause}
+          onResetSpawn={handleResetSpawn}
+          onMainMenu={handleMainMenu}
+        />
       )}
 
       {mode === 'skilltree' && (
@@ -298,6 +424,11 @@ export default function App() {
           snapshot={inventory}
           onEatSlot={handleEatSlot}
           onEquipSlot={handleEquipSlot}
+          onEquipArmor={handleEquipArmor}
+          onUnequipArmor={handleUnequipArmor}
+          onSelectSpellSlot={handleSelectSpellSlot}
+          onEquipSpell={handleEquipSpell}
+          onUnequipSpell={handleUnequipSpell}
           onDropSlotOne={handleDropSlotOne}
           onDropLog={handleDropLog}
           onClose={handleResume}
@@ -306,6 +437,14 @@ export default function App() {
 
       {mode === 'crafting' && (
         <CraftingModal
+          snapshot={inventory}
+          onCraft={handleCraft}
+          onClose={handleResume}
+        />
+      )}
+
+      {mode === 'spellcraft' && (
+        <SpellCraftModal
           snapshot={inventory}
           onCraft={handleCraft}
           onClose={handleResume}

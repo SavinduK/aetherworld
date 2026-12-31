@@ -397,7 +397,7 @@ export class WorldInteractionSystem {
    * Returns `{ hit: boolean, targetKind }` so durability drops only on real strikes.
    */
   public swingToolAtCrosshair(
-    toolId: 'flint_knife' | 'flint_axe',
+    toolId: 'flint_knife' | 'flint_axe' | 'wooden_spear',
     camera: THREE.PerspectiveCamera,
     originX: number,
     originZ: number,
@@ -420,7 +420,7 @@ export class WorldInteractionSystem {
       entityId: -1,
     };
     this.raycastCrosshair(camera, originX, originZ, tmpHit);
-    const reach = toolId === 'flint_axe' ? 4.35 : 3.65;
+    const reach = toolId === 'wooden_spear' ? 5.6 : toolId === 'flint_axe' ? 4.35 : 3.65;
     if (!tmpHit.hit || tmpHit.dist > reach || tmpHit.targetKind === 'terrain' || tmpHit.targetKind === 'none') {
       return { hit: false, targetKind: 'none' };
     }
@@ -428,7 +428,9 @@ export class WorldInteractionSystem {
     const prevShock = this.shockDamage;
     const prevChain = this.chainEnabled;
     this.chainEnabled = false;
-    if (toolId === 'flint_axe') {
+    if (toolId === 'wooden_spear') {
+      this.shockDamage = tmpHit.targetKind === 'entity' ? 52 : 24;
+    } else if (toolId === 'flint_axe') {
       this.shockDamage =
         tmpHit.targetKind === 'tree' || tmpHit.targetKind === 'fallen_trunk'
           ? 64
@@ -464,6 +466,106 @@ export class WorldInteractionSystem {
       out.push({ x: f.x, z: f.z, radius: f.radius });
     }
     return out.length;
+  }
+
+  /** Ignite flammable bushes near a Fire Elemental fireball impact. */
+  public igniteBushesNear(gx: number, gz: number, radius = 3.8): number {
+    const nearCount = this.vegetation.getPlantsInRadius(gx, gz, radius, this._nearbyPlants);
+    let ignited = 0;
+    const chainId = this.nextChainId++;
+    for (let i = 0; i < nearCount && ignited < 2; i++) {
+      const p = this._nearbyPlants[i];
+      if (!isFlammablePlant(p)) continue;
+      if (this.igniteBush(p, chainId, 0)) {
+        ignited++;
+      }
+    }
+    if (ignited === 0) {
+      this.effects.spawnFlame(gx, sampleTerrainFull(gx, gz, this.seedHash).height + 0.35, gz, 0.45, 0.85);
+    }
+    return ignited;
+  }
+
+  /** Apply spell damage to all registered entities inside a sphere around `(gx, gy, gz)`. */
+  public damageEntitiesInRadius(
+    gx: number,
+    gy: number,
+    gz: number,
+    radius: number,
+    amount: number,
+    dirX: number,
+    dirZ: number,
+    kind: DamageEvent['kind'] = 'energy_orb',
+    stopOnFirst = false,
+  ): number {
+    let hitCount = 0;
+    const len = Math.hypot(dirX, dirZ) || 1;
+    const nx = dirX / len;
+    const nz = dirZ / len;
+    for (let i = 0; i < this.extraTargets.length; i++) {
+      const target = this.extraTargets[i];
+      if (target.damageable.destroyed) continue;
+      target.getPosition(this._tmpPos);
+      const centerY = this._tmpPos.y + target.height * 0.5;
+      const dist = Math.hypot(this._tmpPos.x - gx, centerY - gy, this._tmpPos.z - gz);
+      if (dist > radius + target.radius) continue;
+      target.damageable.takeDamage({
+        amount,
+        kind,
+        hitX: this._tmpPos.x,
+        hitY: centerY,
+        hitZ: this._tmpPos.z,
+        dirX: nx,
+        dirY: 0,
+        dirZ: nz,
+      });
+      hitCount++;
+      if (stopOnFirst) break;
+    }
+    return hitCount;
+  }
+
+  /** Find the nearest unburned edible bush or fern within `radius` metres for foraging prey. */
+  public findNearestEdibleBush(
+    gx: number,
+    gz: number,
+    radius: number,
+  ): { id: number; x: number; y: number; z: number } | null {
+    const nearCount = this.vegetation.getPlantsInRadius(gx, gz, radius, this._nearbyPlants);
+    let bestId = -1;
+    let bestX = 0;
+    let bestY = 0;
+    let bestZ = 0;
+    let bestDistSq = radius * radius;
+    for (let i = 0; i < nearCount; i++) {
+      const p = this._nearbyPlants[i];
+      if (!isFlammablePlant(p)) continue;
+      if (this.firePlantIds.has(p.id)) continue;
+      const dx = p.x - gx;
+      const dz = p.z - gz;
+      const dSq = dx * dx + dz * dz;
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        bestId = p.id;
+        bestX = p.x;
+        bestY = p.y;
+        bestZ = p.z;
+      }
+    }
+    if (bestId === -1) return null;
+    return { id: bestId, x: bestX, y: bestY, z: bestZ };
+  }
+
+  /** Consume a bush or fern when grazed by a hungry prey animal. */
+  public browseBush(plantId: number): boolean {
+    if (this.firePlantIds.has(plantId)) return false;
+    const p = this.vegetation.getPlantById(plantId);
+    if (!p || !isFlammablePlant(p)) return false;
+    if (this.store.isPlantRemoved(p.id)) return false;
+    this.store.markPlantRemoved(p.id, p.x, p.z);
+    this.plantHealth.delete(p.id);
+    this.vegetation.markDirty();
+    return true;
   }
 
   public resetSeed(seedHash: number): void {
