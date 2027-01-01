@@ -1340,7 +1340,7 @@ export class VegetationRenderer {
   private readonly treeNearDist: number;
   private readonly treeFarDist: number;
   private readonly understoryDist: number;
-  private readonly gameSecondsPerDay = 30;
+  private readonly gameSecondsPerDay = 16;
 
   constructor(
     scene: THREE.Scene,
@@ -1869,6 +1869,7 @@ export class VegetationRenderer {
     playerGlobalZ: number,
     originX: number,
     originZ: number,
+    rainBoost = 1.0,
   ): void {
     this.windUniforms.uVegTime.value = elapsed;
     this.windUniforms.uVegOrigin.value.set(originX, originZ);
@@ -1922,7 +1923,7 @@ export class VegetationRenderer {
       this.packsDirty = true;
     }
 
-    this.simAccumSec += dt;
+    this.simAccumSec += dt * rainBoost;
     if (this.simAccumSec >= 1.0) {
       const dtDays = this.simAccumSec / this.gameSecondsPerDay;
       this.simAccumSec = 0;

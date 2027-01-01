@@ -358,7 +358,12 @@ export default function App() {
       )}
 
       {mode === 'title' && (
-        <TitleOverlay onPlay={handleOpenWorlds} onControls={handleOpenControlsFromTitle} />
+        <TitleOverlay
+          muted={muted}
+          onToggleMute={handleToggleMute}
+          onPlay={handleOpenWorlds}
+          onControls={handleOpenControlsFromTitle}
+        />
       )}
 
       {mode === 'worlds' && (
@@ -377,8 +382,6 @@ export default function App() {
         <>
           <HudOverlay
             hud={hud}
-            muted={muted}
-            onToggleMute={handleToggleMute}
             onPause={handlePause}
             onOpenInventory={handleOpenInventory}
             onInteract={handleInteract}

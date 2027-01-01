@@ -1,13 +1,26 @@
-import { Gamepad2, Play } from 'lucide-react';
+import { Gamepad2, Play, Volume2, VolumeX } from 'lucide-react';
 
 interface TitleOverlayProps {
+  muted: boolean;
+  onToggleMute: () => void;
   onPlay: () => void;
   onControls: () => void;
 }
 
-export function TitleOverlay({ onPlay, onControls }: TitleOverlayProps) {
+export function TitleOverlay({ muted, onToggleMute, onPlay, onControls }: TitleOverlayProps) {
   return (
     <div className="pointer-events-none fixed inset-0 z-20 flex flex-col items-center justify-center p-6 md:p-12">
+      {/* Sound toggle anchored top-right on the start screen */}
+      <button
+        type="button"
+        onClick={onToggleMute}
+        aria-label={muted ? 'Unmute audio' : 'Mute audio'}
+        title={muted ? 'Unmute audio' : 'Mute audio'}
+        className="pointer-events-auto fixed top-4 right-4 z-25 flex h-11 w-11 cursor-pointer items-center justify-center rounded-lg border border-[#f5d080]/38 bg-[#121d2b]/82 text-[#f4f7f8] shadow-[0_8px_22px_rgba(8,14,22,0.4)] backdrop-blur-[2px] transition-colors hover:border-[#f5d080]/68 hover:bg-[#1a293c]/92 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white md:top-5 md:right-5"
+      >
+        {muted ? <VolumeX className="h-5 w-5" /> : <Volume2 className="h-5 w-5 text-[#ffd978]" />}
+      </button>
+
       {/* Atmospheric vignette framing the live sunlit 3D world */}
       <div
         className="pointer-events-none fixed inset-0 -z-10"

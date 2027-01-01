@@ -61,6 +61,7 @@ import {
   RegisteredWorldTarget,
   WorldInteractionSystem,
 } from './interaction/interactionSystem';
+import { WeatherSystem } from './weather';
 
 const FLOATING_ORIGIN_THRESHOLD = 256;
 
@@ -108,6 +109,7 @@ export class TerrainEngine {
   private readonly shieldVisual: ShieldSpellVisual;
   private readonly skills: SkillProgressionStore;
   private readonly inventory = new InventoryStore();
+  private readonly weather: WeatherSystem;
   private readonly audio: TerrainAudio;
 
   private seed = DEFAULT_SEED;
@@ -237,6 +239,8 @@ export class TerrainEngine {
       this.seedHash,
       this.rig.isMobile,
     );
+
+    this.weather = new WeatherSystem(this.rig.scene, this.seedHash);
 
     this.lootDrops = new LootDropSystem(this.rig.scene, this.seedHash, {
       canCollect: (itemId, count) => this.inventory.canAddItem(itemId, count),
@@ -1027,7 +1031,13 @@ export class TerrainEngine {
       this.timeOfDay = 6.5 / 24;
       this.vegetation.advanceDays(6);
       this.ecosystem.advanceTime(25);
-      const tod = this.rig.updateTimeOfDay(this.timeOfDay, this.undergroundFactor);
+      const ws = this.weather.getWeatherState();
+      const tod = this.rig.updateTimeOfDay(
+        this.timeOfDay,
+        this.undergroundFactor,
+        ws.intensity,
+        ws.isSnowStorm,
+      );
       this.isNight = tod.isNight;
       this.timePhase = tod.phase;
       this.audio.playBedRest();
@@ -1234,7 +1244,13 @@ export class TerrainEngine {
       }
       this.notifyInventory();
 
-      const tod = this.rig.updateTimeOfDay(this.timeOfDay, this.undergroundFactor);
+      const ws = this.weather.getWeatherState();
+      const tod = this.rig.updateTimeOfDay(
+        this.timeOfDay,
+        this.undergroundFactor,
+        ws.intensity,
+        ws.isSnowStorm,
+      );
       this.isNight = tod.isNight;
       this.timePhase = tod.phase;
 
@@ -1406,6 +1422,7 @@ export class TerrainEngine {
     this.chunkManager.resetSeed(this.seedHash, originX, originZ);
     this.vegetation.resetSeed(this.seedHash);
     this.ecosystem.resetSeed(this.seedHash);
+    this.weather.resetSeed(this.seedHash);
     this.rocks.resetSeed(this.seedHash);
     this.ruins.resetSeed(this.seedHash);
     this.chambers.resetSeed();
@@ -2012,6 +2029,20 @@ export class TerrainEngine {
       this.rig.sunDir,
     );
 
+    // Update dynamic weather cycle (rain in temperate/desert biomes, snow storms in cold biomes)
+    const ug = this.undergroundFactor;
+    const weatherState = this.weather.update(
+      this.mode === 'playing' ? dt : 0,
+      this.elapsed,
+      this.rig.camera.position.x,
+      this.rig.camera.position.y,
+      this.rig.camera.position.z,
+      this._biomeWSnow,
+      ug,
+    );
+    const rainGrowthBoost =
+      weatherState.kind === 'rain' ? 1.0 + weatherState.intensity * 1.6 : 1.0;
+
     this.vegetation.update(
       dt,
       this.elapsed,
@@ -2020,6 +2051,7 @@ export class TerrainEngine {
       useMenuCamera ? this.spawnZ : this.player.globalZ,
       this.chunkManager.originX,
       this.chunkManager.originZ,
+      rainGrowthBoost,
     );
 
     this.rocks.update(
@@ -2057,9 +2089,13 @@ export class TerrainEngine {
       }
     }
 
-    // Smooth day/night lighting + subterranean secret room fog/bloom transition
-    const ug = this.undergroundFactor;
-    const tod = this.rig.updateTimeOfDay(this.timeOfDay, ug);
+    // Smooth day/night lighting + weather overcast + subterranean secret room fog/bloom transition
+    const tod = this.rig.updateTimeOfDay(
+      this.timeOfDay,
+      ug,
+      weatherState.intensity,
+      weatherState.isSnowStorm,
+    );
     this.isNight = tod.isNight;
     this.timePhase = tod.phase;
 
@@ -2086,6 +2122,7 @@ export class TerrainEngine {
       this.chunkManager.originX,
       this.chunkManager.originZ,
       ug,
+      rainGrowthBoost,
     );
 
     this.dispersers.update(
@@ -2113,6 +2150,8 @@ export class TerrainEngine {
       this.isNight,
       (out) => this.interaction.getActiveFires(out),
       this.player.crouching,
+      weatherState.kind,
+      weatherState.intensity,
     );
 
     this.goblins.update(
@@ -2238,6 +2277,7 @@ export class TerrainEngine {
     this.ruins.dispose();
     this.rocks.dispose();
     this.ecosystem.dispose();
+    this.weather.dispose();
     this.vegetation.dispose();
     this.chunkManager.dispose();
     this.horizonOcean.geometry.dispose();

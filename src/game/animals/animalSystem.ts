@@ -10,11 +10,19 @@ import { SEA_LEVEL } from '../types';
 import { AnimalAssetLibrary, AnimalModelRig } from './models';
 import { createAnimalTextures, AnimalTextureSet } from './textures';
 import { ANIMAL_SPECS, AnimalSpeciesId, FireHazard } from './types';
+import {
+  BABY_GROWTH_SECONDS,
+  BREED_COOLDOWN_SEC,
+  BREED_HUNGER_COST,
+  BREED_HUNGER_MIN,
+  getPackMaxCapacity,
+  VirtualAnimalMember,
+  VirtualPackManager,
+} from './virtualPacks';
 
-const CELL_SIZE = 44;
-const LOAD_RADIUS = 128;
-const DESPAWN_RADIUS = 165;
-const MAX_ACTIVE_ANIMALS = 44;
+const LOAD_RADIUS = 104;
+const DESPAWN_RADIUS = 136;
+const MAX_ACTIVE_ANIMALS = 28;
 const MAX_SPROUTS = 42;
 const MAX_ROOT_SPIRES = 12;
 const MAX_PARTICLES = 64;
@@ -130,6 +138,12 @@ interface AnimalInstance {
   territoryX: number;
   territoryZ: number;
   territoryRadius: number;
+  // Reproduction & growth state
+  growth: number; // 0..1 (<1 baby, 1 adult)
+  baseScaleJitter: number;
+  breedCooldown: number;
+  parentEntityId: number;
+  reproCheckTimer: number;
 }
 
 interface IceShardProjectile {
@@ -207,6 +221,7 @@ export class AnimalSystem {
 
   private readonly animals = new Map<number, AnimalInstance>();
   private readonly spawnedCells = new Set<string>();
+  private readonly virtualPacks: VirtualPackManager;
   private readonly projectiles: IceShardProjectile[] = [];
   private readonly sprouts: SproutInstance[] = [];
   private readonly roots: RisingRootInstance[] = [];
@@ -241,6 +256,7 @@ export class AnimalSystem {
 
     this.textures = createAnimalTextures();
     this.assets = new AnimalAssetLibrary(this.textures);
+    this.virtualPacks = new VirtualPackManager(seedHash);
 
     this.shardGeo = new THREE.OctahedronGeometry(0.16, 0);
     this.shardGeo.scale(0.65, 0.65, 1.9);
@@ -298,6 +314,7 @@ export class AnimalSystem {
     this.seedHash = seedHash;
     this.clearAll();
     this.spawnedCells.clear();
+    this.virtualPacks.resetSeed(seedHash);
     this.starterHerdSpawned = false;
     this.lastScanX = Number.NaN;
     this.lastScanZ = Number.NaN;
@@ -521,6 +538,14 @@ export class AnimalSystem {
     rng: () => number,
     territoryCenterX?: number,
     territoryCenterZ?: number,
+    memberOverride?: {
+      isMale?: boolean;
+      hunger?: number;
+      health?: number;
+      growth?: number;
+      breedCooldown?: number;
+      parentEntityId?: number;
+    },
   ): AnimalInstance | null {
     if (this.animals.size >= MAX_ACTIVE_ANIMALS) return null;
     const sample = sampleTerrainFull(x, z, this.seedHash);
@@ -530,9 +555,17 @@ export class AnimalSystem {
     if (slope > 0.40) return null;
 
     const spec = ANIMAL_SPECS[species];
-    const isMale = species === 'deer' ? rng() < 0.48 : rng() < 0.5;
+    const isMale =
+      memberOverride?.isMale !== undefined
+        ? memberOverride.isMale
+        : species === 'deer'
+          ? rng() < 0.48
+          : rng() < 0.5;
+    const growth = Math.max(0.05, Math.min(1, memberOverride?.growth ?? 1.0));
+    const growthScale = 0.48 + growth * 0.52;
     const scaleJitter = 0.94 + rng() * 0.13;
     const rig = this.assets.buildModel(species, isMale, scaleJitter);
+    rig.root.scale.setScalar(growthScale);
     const entityId = this.nextEntityId++;
 
     const initYaw = rng() * Math.PI * 2;
@@ -540,12 +573,19 @@ export class AnimalSystem {
     rig.root.rotation.y = initYaw;
     this.scene.add(rig.root);
 
+    const initHp =
+      memberOverride?.health !== undefined
+        ? Math.max(1, Math.min(spec.maxHp, memberOverride.health))
+        : growth < 1
+          ? Math.max(8, Math.round(spec.maxHp * (0.4 + growth * 0.6)))
+          : spec.maxHp;
+
     let inst!: AnimalInstance;
     const damageable: Damageable = {
       id: entityId,
       kind: 'enemy',
       maxHealth: spec.maxHp,
-      health: spec.maxHp,
+      health: initHp,
       get destroyed() {
         return inst.state === 'dead';
       },
@@ -610,8 +650,8 @@ export class AnimalSystem {
     const target: RegisteredWorldTarget = {
       damageable,
       getPosition: (out: THREE.Vector3) => out.set(inst.x, inst.y, inst.z),
-      radius: spec.hitRadius * scaleJitter,
-      height: spec.hitHeight * scaleJitter,
+      radius: spec.hitRadius * scaleJitter * growthScale,
+      height: spec.hitHeight * scaleJitter * growthScale,
     };
     this.callbacks.onRegisterTarget(target);
 
@@ -654,7 +694,7 @@ export class AnimalSystem {
       trailAccum: 0.1 + rng() * 0.2,
       attackDidHit: false,
       howlCooldown: 4 + rng() * 14,
-      hunger: 66 + rng() * 28,
+      hunger: memberOverride?.hunger ?? (68 + rng() * 26),
       threatX: x,
       threatZ: z,
       hasThreat: false,
@@ -666,6 +706,11 @@ export class AnimalSystem {
       territoryX: territoryCenterX ?? x,
       territoryZ: territoryCenterZ ?? z,
       territoryRadius: species === 'wolf' ? 24 : species === 'polar_bear' ? 28 : 0,
+      growth,
+      baseScaleJitter: scaleJitter,
+      breedCooldown: memberOverride?.breedCooldown ?? (16 + rng() * 28),
+      parentEntityId: memberOverride?.parentEntityId ?? -1,
+      reproCheckTimer: 1.5 + rng() * 2.5,
     };
 
     this.animals.set(entityId, inst);
@@ -679,6 +724,14 @@ export class AnimalSystem {
     this.callbacks.onUnregisterTarget(a.entityId);
     const spec = ANIMAL_SPECS[a.species];
     this.callbacks.onAnimalDefeated(a.species, spec.xpReward, a.x, a.y, a.z, a.isMale);
+    // If all members of this pack are now dead, remove the virtual pack too
+    let survivors = 0;
+    for (const other of this.animals.values()) {
+      if (other.cellKey === a.cellKey && other.state !== 'dead') survivors++;
+    }
+    if (survivors === 0 && !a.cellKey.startsWith('starter')) {
+      this.virtualPacks.removePack(a.cellKey);
+    }
     this.spawnBurst(
       a.x,
       a.y + spec.shoulderHeight * 0.6,
@@ -891,157 +944,158 @@ export class AnimalSystem {
     if (!Number.isNaN(chosenX)) {
       const groupId = this.nextGroupId++;
       if (chosenSnow) {
-        for (let i = 0; i < 3; i++) {
-          this.spawnAnimal('arctic_hare', chosenX + (i - 1) * 2.8, chosenZ + (rng() - 0.5) * 2.6, groupId, 'starter', 0, rng);
+        const members: VirtualAnimalMember[] = [];
+        for (let i = 0; i < 2; i++) {
+          const isMale = i === 0;
+          this.spawnAnimal('arctic_hare', chosenX + (i - 0.5) * 2.8, chosenZ + (rng() - 0.5) * 2.4, groupId, 'starter', 0, rng, undefined, undefined, {
+            isMale,
+            hunger: 86,
+            breedCooldown: 10,
+          });
+          members.push({ isMale, hunger: 86, health: ANIMAL_SPECS.arctic_hare.maxHp, growth: 1, breedCooldown: 10, offsetX: (i - 0.5) * 2.8, offsetZ: 0 });
         }
+        this.virtualPacks.registerLivePack('starter', 'arctic_hare', groupId, chosenX, chosenZ, members);
       } else {
-        const count = 4;
+        const count = 3;
+        const members: VirtualAnimalMember[] = [];
         for (let i = 0; i < count; i++) {
           const oa = (i / count) * Math.PI * 2 + rng() * 0.4;
-          const r = 1.8 + rng() * 2.6;
-          this.spawnAnimal('deer', chosenX + Math.cos(oa) * r, chosenZ + Math.sin(oa) * r, groupId, 'starter', 0, rng);
+          const r = 1.8 + rng() * 2.4;
+          const isMale = i === 0 ? true : i === 1 ? false : rng() < 0.5;
+          this.spawnAnimal('deer', chosenX + Math.cos(oa) * r, chosenZ + Math.sin(oa) * r, groupId, 'starter', 0, rng, undefined, undefined, {
+            isMale,
+            hunger: 84,
+            breedCooldown: 14,
+          });
+          members.push({ isMale, hunger: 84, health: ANIMAL_SPECS.deer.maxHp, growth: 1, breedCooldown: 14, offsetX: Math.cos(oa) * r, offsetZ: Math.sin(oa) * r });
         }
+        this.virtualPacks.registerLivePack('starter', 'deer', groupId, chosenX, chosenZ, members);
       }
     }
 
-    // Also place a visible Wolf pack (2) and Moss Stag slightly further out on the opposite side of spawn
+    // Place a smaller starter Wolf pair (male + female) and Moss Stag further out
     if (!chosenSnow && !Number.isNaN(chosenX)) {
       const baseAng = Math.atan2(chosenZ - playerGZ, chosenX - playerGX) + Math.PI;
-      const wx = playerGX + Math.cos(baseAng + 0.55) * 44;
-      const wz = playerGZ + Math.sin(baseAng + 0.55) * 44;
+      const wx = playerGX + Math.cos(baseAng + 0.55) * 48;
+      const wz = playerGZ + Math.sin(baseAng + 0.55) * 48;
       const wGroup = this.nextGroupId++;
       for (let i = 0; i < 2; i++) {
-        this.spawnAnimal('wolf', wx + (i - 0.5) * 3.4, wz + (rng() - 0.5) * 2.5, wGroup, 'starter_wolf', i * Math.PI, rng, wx, wz);
+        this.spawnAnimal('wolf', wx + (i - 0.5) * 3.4, wz + (rng() - 0.5) * 2.5, wGroup, 'starter_wolf', i * Math.PI, rng, wx, wz, {
+          isMale: i === 0,
+          hunger: 82,
+          breedCooldown: 24,
+        });
       }
 
-      const sx = playerGX + Math.cos(baseAng - 0.6) * 46;
-      const sz = playerGZ + Math.sin(baseAng - 0.6) * 46;
+      const sx = playerGX + Math.cos(baseAng - 0.6) * 52;
+      const sz = playerGZ + Math.sin(baseAng - 0.6) * 52;
       this.spawnAnimal('moss_stag', sx, sz, this.nextGroupId++, 'starter_stag', 0, rng, sx, sz);
     }
   }
 
   private streamWildlifeAround(playerGX: number, playerGZ: number, isNight: boolean): void {
-    const minCx = Math.floor((playerGX - LOAD_RADIUS) / CELL_SIZE);
-    const maxCx = Math.floor((playerGX + LOAD_RADIUS) / CELL_SIZE);
-    const minCz = Math.floor((playerGZ - LOAD_RADIUS) / CELL_SIZE);
-    const maxCz = Math.floor((playerGZ + LOAD_RADIUS) / CELL_SIZE);
-
     const ruins = getMagicRuinsNearBounds(
-      playerGX - LOAD_RADIUS - 20,
-      playerGX + LOAD_RADIUS + 20,
-      playerGZ - LOAD_RADIUS - 20,
-      playerGZ + LOAD_RADIUS + 20,
+      playerGX - 360,
+      playerGX + 360,
+      playerGZ - 360,
+      playerGZ + 360,
       this.seedHash,
     );
 
-    // Sort cells nearest-first so wildlife ALWAYS populates around the player before hitting MAX_ACTIVE_ANIMALS!
-    const candidates: Array<{ cx: number; cz: number; dSq: number }> = [];
-    for (let cz = minCz; cz <= maxCz; cz++) {
-      for (let cx = minCx; cx <= maxCx; cx++) {
-        const key = `${cx},${cz}`;
-        if (this.spawnedCells.has(key)) continue;
-        const dx = (cx + 0.5) * CELL_SIZE - playerGX;
-        const dz = (cz + 0.5) * CELL_SIZE - playerGZ;
-        candidates.push({ cx, cz, dSq: dx * dx + dz * dz });
-      }
-    }
-    candidates.sort((a, b) => a.dSq - b.dSq);
+    // 1. Discover & maintain lightweight virtual packs in nearby unloaded chunks
+    this.virtualPacks.discoverAround(playerGX, playerGZ, ruins, isNight);
 
-    for (let ci = 0; ci < candidates.length; ci++) {
-      if (this.animals.size >= MAX_ACTIVE_ANIMALS) break;
-      const { cx, cz } = candidates[ci];
-      const key = `${cx},${cz}`;
-
-      const cellHash = mix32(
-        Math.imul(cx | 0, 374761393) +
-          Math.imul(cz | 0, 668265263) +
-          Math.imul(this.seedHash ^ 0x3b8f2c11, 1442695041),
-      );
-      const rng = makeRng(cellHash);
-      // ~78% of cells hold a natural herd, pack, or solo magical creature
-      if (rng() > 0.78) {
-        this.spawnedCells.add(key);
-        continue;
-      }
-
-      const wx = (cx + 0.2 + rng() * 0.6) * CELL_SIZE;
-      const wz = (cz + 0.2 + rng() * 0.6) * CELL_SIZE;
-      if (Math.hypot(wx - playerGX, wz - playerGZ) < 16) continue;
-
-      // Avoid spawning inside ruins or on top of Soul Guardians
-      let nearRuin = false;
-      for (let i = 0; i < ruins.length; i++) {
-        if (Math.hypot(wx - ruins[i].x, wz - ruins[i].z) < 16) {
-          nearRuin = true;
-          break;
-        }
-      }
-      if (nearRuin) {
-        this.spawnedCells.add(key);
-        continue;
-      }
-
-      const sample = sampleTerrainFull(wx, wz, this.seedHash);
-      if (sample.height < SEA_LEVEL + 0.45 || (sample.waterLevel !== null && sample.height < sample.waterLevel)) {
-        this.spawnedCells.add(key);
-        continue;
-      }
-      const slope = sampleSlope(wx, wz, this.seedHash, 3);
-      if (slope > 0.36) {
-        this.spawnedCells.add(key);
-        continue;
-      }
-
-      const bw = sampleBiomes(wx, wz, sample.height, slope, this.seedHash);
-      const groupId = this.nextGroupId++;
-      const roll = rng();
-
-      let species: AnimalSpeciesId | null = null;
-      if (bw.snow >= 0.28 || bw.dominant === 'snow') {
-        if (isNight ? roll < 0.40 : roll < 0.18) species = 'ice_wisp';
-        else if (roll < 0.70) species = 'arctic_hare';
-        else species = 'polar_bear';
-      } else if (bw.forest >= 0.22 || bw.dominant === 'forest' || bw.desert < 0.55) {
-        if (roll < 0.50) species = 'deer';
-        else if (roll < 0.84) species = 'wolf';
-        else species = 'moss_stag';
-      }
-
-      this.spawnedCells.add(key);
-      if (!species) continue;
-
-      const spec = ANIMAL_SPECS[species];
-      const count =
-        spec.groupMin + Math.floor(rng() * (spec.groupMax - spec.groupMin + 1));
-
-      for (let i = 0; i < count; i++) {
-        if (this.animals.size >= MAX_ACTIVE_ANIMALS) break;
-        const ang = (i / Math.max(1, count)) * Math.PI * 2 + rng() * 0.5;
-        const spread = count === 1 ? 0 : 1.8 + rng() * 3.4;
-        this.spawnAnimal(
-          species,
-          wx + Math.cos(ang) * spread,
-          wz + Math.sin(ang) * spread,
-          groupId,
-          key,
-          (i / Math.max(1, count)) * Math.PI * 2,
-          rng,
-          wx,
-          wz,
-        );
-      }
-    }
-
-    // Despawn very distant wildlife cleanly and free its cell for later return
+    // 2. Dehydrate distant live packs back into VirtualPack records (preserving members, hunger, babies, growth!)
     const despawnSq = DESPAWN_RADIUS * DESPAWN_RADIUS;
-    for (const [id, a] of this.animals) {
+    const liveByCell = new Map<string, AnimalInstance[]>();
+    for (const a of this.animals.values()) {
       if (a.state === 'dead' || a.cellKey.startsWith('starter')) continue;
-      if ((a.x - playerGX) ** 2 + (a.z - playerGZ) ** 2 > despawnSq) {
-        this.callbacks.onUnregisterTarget(a.entityId);
-        this.scene.remove(a.rig.root);
-        for (const m of a.rig.disposableMats) m.dispose();
-        this.spawnedCells.delete(a.cellKey);
-        this.animals.delete(id);
+      let list = liveByCell.get(a.cellKey);
+      if (!list) {
+        list = [];
+        liveByCell.set(a.cellKey, list);
+      }
+      list.push(a);
+    }
+
+    for (const [cellKey, members] of liveByCell) {
+      let avgX = 0;
+      let avgZ = 0;
+      for (let i = 0; i < members.length; i++) {
+        avgX += members[i].x;
+        avgZ += members[i].z;
+      }
+      avgX /= members.length;
+      avgZ /= members.length;
+      if ((avgX - playerGX) ** 2 + (avgZ - playerGZ) ** 2 > despawnSq) {
+        const snapshot: VirtualAnimalMember[] = [];
+        for (let i = 0; i < members.length; i++) {
+          const m = members[i];
+          snapshot.push({
+            isMale: m.isMale,
+            hunger: m.hunger,
+            health: m.damageable.health,
+            growth: m.growth,
+            breedCooldown: m.breedCooldown,
+            offsetX: Math.max(-8, Math.min(8, m.x - avgX)),
+            offsetZ: Math.max(-8, Math.min(8, m.z - avgZ)),
+          });
+          this.callbacks.onUnregisterTarget(m.entityId);
+          this.scene.remove(m.rig.root);
+          for (const mat of m.rig.disposableMats) mat.dispose();
+          this.animals.delete(m.entityId);
+        }
+        this.spawnedCells.delete(cellKey);
+        this.virtualPacks.dehydratePack(cellKey, avgX, avgZ, snapshot);
+      }
+    }
+
+    // 3. Hydrate nearest unloaded virtual packs inside LIVE_LOAD_RADIUS into actual 3D mobs
+    const loadSq = LOAD_RADIUS * LOAD_RADIUS;
+    const toHydrate: Array<{ pack: ReturnType<VirtualPackManager['getPack']> & object; dSq: number }> = [];
+    for (const pack of this.virtualPacks.getAllPacks()) {
+      if (pack.liveLoaded || pack.members.length === 0 || pack.cellKey.startsWith('starter')) continue;
+      if (this.spawnedCells.has(pack.cellKey)) continue;
+      const dSq = (pack.x - playerGX) ** 2 + (pack.z - playerGZ) ** 2;
+      if (dSq > loadSq || dSq < 14 * 14) continue;
+      toHydrate.push({ pack, dSq });
+    }
+    toHydrate.sort((a, b) => a.dSq - b.dSq);
+
+    for (let pi = 0; pi < toHydrate.length; pi++) {
+      if (this.animals.size >= MAX_ACTIVE_ANIMALS) break;
+      const pack = toHydrate[pi].pack;
+      const cellHash = mix32(pack.groupId * 2654435761 ^ this.seedHash);
+      const rng = makeRng(cellHash);
+      let hydratedAny = false;
+
+      for (let i = 0; i < pack.members.length; i++) {
+        if (this.animals.size >= MAX_ACTIVE_ANIMALS) break;
+        const m = pack.members[i];
+        const spawned = this.spawnAnimal(
+          pack.species,
+          pack.x + m.offsetX,
+          pack.z + m.offsetZ,
+          pack.groupId,
+          pack.cellKey,
+          (i / Math.max(1, pack.members.length)) * Math.PI * 2,
+          rng,
+          pack.x,
+          pack.z,
+          {
+            isMale: m.isMale,
+            hunger: m.hunger,
+            health: m.health,
+            growth: m.growth,
+            breedCooldown: m.breedCooldown,
+          },
+        );
+        if (spawned) hydratedAny = true;
+      }
+
+      if (hydratedAny) {
+        pack.liveLoaded = true;
+        this.spawnedCells.add(pack.cellKey);
       }
     }
   }
@@ -1060,6 +1114,8 @@ export class AnimalSystem {
     isNight: boolean,
     getActiveFires?: (out: FireHazard[]) => number,
     playerCrouching = false,
+    weatherKind: 'clear' | 'rain' | 'snow_storm' = 'clear',
+    weatherIntensity = 0,
   ): void {
     this.lastOriginX = originX;
     this.lastOriginZ = originZ;
@@ -1076,6 +1132,9 @@ export class AnimalSystem {
       this.lastScanZ = playerGZ;
       this.streamWildlifeAround(playerGX, playerGZ, isNight);
     }
+
+    // Tick headless virtual packs in nearby unloaded chunks (~1 Hz batched)
+    this.virtualPacks.tickVirtualPacks(dt, playerGX, playerGZ, weatherIntensity);
 
     const fireCount = getActiveFires ? getActiveFires(this._fireBuf) : 0;
     this.globalHowlCooldown = Math.max(0, this.globalHowlCooldown - dt);
@@ -1135,9 +1194,10 @@ export class AnimalSystem {
         a.rig.primaryMat.emissiveIntensity = 0.3 + Math.abs(Math.sin(elapsed * 26)) * 0.4;
       } else {
         a.rig.primaryMat.emissive.setHex(a.rig.baseEmissiveHex);
+        const wispStormBoost = weatherKind === 'snow_storm' ? weatherIntensity * 0.65 : 0;
         a.rig.primaryMat.emissiveIntensity =
           a.species === 'ice_wisp'
-            ? (isNight ? 1.55 : 0.72)
+            ? (isNight ? 1.55 : 0.72) + wispStormBoost
             : a.rig.baseEmissiveIntensity;
       }
 
@@ -1152,6 +1212,116 @@ export class AnimalSystem {
         spec.role === 'magical' ? 0.12 : spec.role === 'predator' ? 0.42 : 0.48;
       const activeFactor = a.moveSpeed > spec.walkSpeed * 1.4 ? 1.55 : a.state === 'sleep' ? 0.35 : 1.0;
       a.hunger = Math.max(0, a.hunger - baseDrain * activeFactor * dt);
+
+      // Baby growth & breeding cooldowns
+      if (a.growth < 1) {
+        const growthRate =
+          a.hunger >= 40 ? 1 / BABY_GROWTH_SECONDS : a.hunger >= 15 ? 0.35 / BABY_GROWTH_SECONDS : 0;
+        if (growthRate > 0) {
+          a.growth = Math.min(1, a.growth + growthRate * dt);
+          const growthScale = 0.48 + a.growth * 0.52;
+          a.rig.root.scale.setScalar(growthScale);
+          a.target.radius = spec.hitRadius * a.baseScaleJitter * growthScale;
+          a.target.height = spec.hitHeight * a.baseScaleJitter * growthScale;
+          if (a.growth >= 1) {
+            a.damageable.health = Math.max(a.damageable.health, spec.maxHp);
+            a.breedCooldown = 25;
+            a.parentEntityId = -1;
+            this.spawnBurst(a.x, a.y + spec.shoulderHeight * 0.7, a.z, 6, '#ffe89c', 2.4, 0.25);
+          }
+        }
+      } else if (a.breedCooldown > 0) {
+        a.breedCooldown = Math.max(0, a.breedCooldown - dt);
+      }
+
+      // Live reproduction: adult male + female of same species with high hunger make a baby!
+      if (
+        a.growth >= 1 &&
+        a.isMale &&
+        a.hunger >= BREED_HUNGER_MIN &&
+        a.breedCooldown <= 0 &&
+        this.animals.size < MAX_ACTIVE_ANIMALS &&
+        a.state !== 'flee' &&
+        a.state !== 'attack' &&
+        a.state !== 'charge' &&
+        a.state !== 'rear_windup' &&
+        a.state !== 'charge_windup'
+      ) {
+        a.reproCheckTimer -= dt;
+        if (a.reproCheckTimer <= 0) {
+          a.reproCheckTimer = 2.0;
+          let packCount = 0;
+          let mate: AnimalInstance | null = null;
+          let bestDist = 18;
+          for (const other of this.animals.values()) {
+            if (other.state === 'dead') continue;
+            if (other.cellKey === a.cellKey && other.species === a.species) packCount++;
+            if (
+              other.species === a.species &&
+              !other.isMale &&
+              other.growth >= 1 &&
+              other.hunger >= BREED_HUNGER_MIN &&
+              other.breedCooldown <= 0 &&
+              other.state !== 'flee' &&
+              other.state !== 'attack'
+            ) {
+              const md = Math.hypot(other.x - a.x, other.z - a.z);
+              if (md < bestDist) {
+                bestDist = md;
+                mate = other;
+              }
+            }
+          }
+          if (mate && packCount < getPackMaxCapacity(a.species)) {
+            if (bestDist <= 3.0) {
+              a.breedCooldown = BREED_COOLDOWN_SEC;
+              mate.breedCooldown = BREED_COOLDOWN_SEC;
+              a.hunger = Math.max(0, a.hunger - BREED_HUNGER_COST);
+              mate.hunger = Math.max(0, mate.hunger - BREED_HUNGER_COST);
+              const bx = (a.x + mate.x) * 0.5;
+              const bz = (a.z + mate.z) * 0.5;
+              const birthRng = makeRng(mix32(a.entityId * 73856093 ^ Math.floor(elapsed * 1000)));
+              this.spawnAnimal(
+                a.species,
+                bx,
+                bz,
+                mate.groupId,
+                mate.cellKey,
+                birthRng() * Math.PI * 2,
+                birthRng,
+                mate.territoryX,
+                mate.territoryZ,
+                {
+                  isMale: birthRng() < 0.5,
+                  hunger: 84,
+                  growth: 0.08,
+                  breedCooldown: 0,
+                  parentEntityId: mate.entityId,
+                },
+              );
+              this.spawnBurst(bx, a.y + spec.shoulderHeight * 0.65, bz, 8, '#ff9ec7', 2.6, 0.3);
+            } else if (a.state === 'wander' || a.state === 'idle' || a.state === 'graze') {
+              a.targetX = mate.x;
+              a.targetZ = mate.z;
+            }
+          }
+        }
+      }
+
+      // Babies loosely follow their parent when calm
+      if (
+        a.growth < 1 &&
+        a.parentEntityId !== -1 &&
+        (a.state === 'wander' || a.state === 'idle' || a.state === 'graze')
+      ) {
+        const parent = this.animals.get(a.parentEntityId);
+        if (parent && parent.state !== 'dead') {
+          if (Math.hypot(parent.x - a.x, parent.z - a.z) > 3.4) {
+            a.targetX = parent.x;
+            a.targetZ = parent.z;
+          }
+        }
+      }
 
       // Show HP bar only when injured or actively provoked
       const showHp = a.damageable.health < a.damageable.maxHealth || (a.provoked && distToPlayer < 28);
@@ -1183,6 +1353,7 @@ export class AnimalSystem {
         playerGX, playerGY, playerGZ, distToPlayer, playerSprinting, playerCrouching,
         combatActive, isNight,
         nearFireDist, nearFireX, nearFireZ,
+        weatherKind, weatherIntensity,
       );
 
       // Terrain grounding & smooth facing
@@ -1229,7 +1400,7 @@ export class AnimalSystem {
       a.rig.root.rotation.y = a.yaw;
 
       // Animate body, limbs, ears, tails, rearing, sleeping, howling, digging, orbiting shards
-      this.animateAnimal(a, spec, actionDt, elapsed, isNight);
+      this.animateAnimal(a, spec, actionDt, elapsed, isNight, weatherKind, weatherIntensity);
     }
 
     this.updateProjectiles(dt, playerGX, playerGY, playerGZ, originX, originZ, combatActive);
@@ -1278,14 +1449,20 @@ export class AnimalSystem {
     nearFireDist: number,
     nearFireX: number,
     nearFireZ: number,
+    weatherKind: 'clear' | 'rain' | 'snow_storm',
+    weatherIntensity: number,
   ): void {
     a.stateTimer += dt;
     const dxP = playerGX - a.x;
     const dzP = playerGZ - a.z;
+    const inRain = weatherKind === 'rain' && weatherIntensity > 0.25;
+    const inStorm = weatherKind === 'snow_storm' && weatherIntensity > 0.25;
+    const rainWalkMult = inRain ? 1 - weatherIntensity * 0.24 : inStorm ? 1 - weatherIntensity * 0.28 : 1.0;
+    const detectMult = inStorm ? 1 - weatherIntensity * 0.36 : inRain ? 1 - weatherIntensity * 0.22 : 1.0;
 
-    // ─── 1. DEER (herds, eats fruits & bushes when hungry, flees predators & player in zigzags, sleeps at night) ───
+    // ─── 1. DEER (herds, eats fruits & bushes when hungry, flees predators & player in zigzags, sleeps at night or shelters in heavy rain) ───
     if (a.species === 'deer') {
-      const nearPred = this.findNearestPredator(a.x, a.z, 19);
+      const nearPred = this.findNearestPredator(a.x, a.z, 19 * detectMult);
       if (nearPred) {
         const shouldAlarm =
           a.state !== 'flee' || Math.hypot(nearPred.x - a.x, nearPred.z - a.z) < 12;
@@ -1293,7 +1470,7 @@ export class AnimalSystem {
           this.alarmGroup(a.groupId, nearPred.x, nearPred.z);
         }
       } else {
-        const alarmDist = playerSprinting ? 14.5 : playerCrouching ? 3.8 : 9.0;
+        const alarmDist = (playerSprinting ? 14.5 : playerCrouching ? 3.8 : 9.0) * detectMult;
         if (combatActive && distToPlayer < alarmDist && a.state !== 'flee') {
           this.alarmGroup(a.groupId, playerGX, playerGZ);
         }
@@ -1318,7 +1495,8 @@ export class AnimalSystem {
         return;
       }
 
-      if (isNight && a.hunger >= 32) {
+      // Rest/bed down at night or during heavy rain when not starving
+      if ((isNight && a.hunger >= 32) || (inRain && weatherIntensity > 0.58 && a.hunger >= 48)) {
         a.state = 'sleep';
         a.moveSpeed = 0;
         a.foodTargetKind = 'none';
@@ -1394,13 +1572,13 @@ export class AnimalSystem {
 
       if (a.state === 'graze' || a.state === 'idle') {
         a.moveSpeed = 0;
-        if (a.stateTimer > 5.2 + (a.entityId % 3)) {
+        if (a.stateTimer > (inRain ? 7.8 : 5.2) + (a.entityId % 3)) {
           a.state = 'wander';
           a.stateTimer = 0;
-          this.pickWanderPoint(a, 14, elapsed);
+          this.pickWanderPoint(a, inRain ? 9 : 14, elapsed);
         }
       } else {
-        this.steerToward(a, a.targetX, a.targetZ, spec.walkSpeed, 3.0, dt);
+        this.steerToward(a, a.targetX, a.targetZ, spec.walkSpeed * rainWalkMult, 3.0, dt);
         if (Math.hypot(a.targetX - a.x, a.targetZ - a.z) < 1.4 || a.stateTimer > 6.5) {
           a.state = 'graze';
           a.stateTimer = 0;
@@ -1469,7 +1647,7 @@ export class AnimalSystem {
 
       const inSpawnSafeZone = Math.hypot(playerGX - this.safeZoneX, playerGZ - this.safeZoneZ) < 13.5;
       const sameHeight = Math.abs(playerGY - 1.7 - a.y) < 4.2;
-      const wolfDetectDist = playerCrouching ? 6.5 : 18;
+      const wolfDetectDist = (playerCrouching ? 6.5 : 18) * detectMult;
       const playerEngaged =
         combatActive &&
         sameHeight &&
@@ -1571,13 +1749,13 @@ export class AnimalSystem {
 
       if (a.state === 'idle') {
         a.moveSpeed = 0;
-        if (a.stateTimer > 3.0) {
+        if (a.stateTimer > (inRain || inStorm ? 4.8 : 3.0)) {
           a.state = 'wander';
           a.stateTimer = 0;
-          this.pickWanderPoint(a, Math.min(18, a.territoryRadius * 0.8), elapsed);
+          this.pickWanderPoint(a, Math.min(inRain ? 12 : 18, a.territoryRadius * 0.8), elapsed);
         }
       } else {
-        this.steerToward(a, a.targetX, a.targetZ, spec.walkSpeed, 3.2, dt);
+        this.steerToward(a, a.targetX, a.targetZ, spec.walkSpeed * rainWalkMult, 3.2, dt);
         if (Math.hypot(a.targetX - a.x, a.targetZ - a.z) < 1.5 || a.stateTimer > 6.5) {
           a.state = 'idle';
           a.stateTimer = 0;
@@ -1673,7 +1851,7 @@ export class AnimalSystem {
         return;
       }
 
-      const hareAlarmDist = playerSprinting ? 14.5 : playerCrouching ? 4.2 : 10.5;
+      const hareAlarmDist = (playerSprinting ? 14.5 : playerCrouching ? 4.2 : 10.5) * detectMult;
       if (combatActive && distToPlayer < hareAlarmDist && a.state !== 'flee' && a.state !== 'freeze') {
         a.threatX = playerGX;
         a.threatZ = playerGZ;
@@ -1805,7 +1983,7 @@ export class AnimalSystem {
         return;
       }
 
-      this.steerToward(a, a.targetX, a.targetZ, spec.walkSpeed, 4.5, dt);
+      this.steerToward(a, a.targetX, a.targetZ, spec.walkSpeed * rainWalkMult, 4.5, dt);
       if (Math.hypot(a.targetX - a.x, a.targetZ - a.z) < 1.0 || a.stateTimer > 5.0) {
         a.state = 'dig';
         a.stateTimer = 0;
@@ -1855,7 +2033,7 @@ export class AnimalSystem {
         return;
       }
 
-      const bearDetectDist = playerCrouching ? 8.0 : 22;
+      const bearDetectDist = (playerCrouching ? 8.0 : 22) * detectMult;
       if (combatActive && Math.abs(playerGY - 1.7 - a.y) < 4.5 && (distToPlayer < bearDetectDist || a.provoked)) {
         if (a.state === 'rear_windup') {
           a.moveSpeed = 0;
@@ -1965,7 +2143,7 @@ export class AnimalSystem {
         return;
       }
 
-      this.steerToward(a, a.targetX, a.targetZ, spec.walkSpeed, 2.2, dt);
+      this.steerToward(a, a.targetX, a.targetZ, spec.walkSpeed * rainWalkMult, 2.2, dt);
       if (Math.hypot(a.targetX - a.x, a.targetZ - a.z) < 2.0 || a.stateTimer > 7.5) {
         a.state = 'sniff';
         a.stateTimer = 0;
@@ -2022,6 +2200,8 @@ export class AnimalSystem {
     dt: number,
     elapsed: number,
     isNight: boolean,
+    weatherKind: 'clear' | 'rain' | 'snow_storm',
+    weatherIntensity: number,
   ): void {
     const r = a.rig;
     const moving = a.moveSpeed > 0.2;
@@ -2029,7 +2209,7 @@ export class AnimalSystem {
       a.walkPhase += dt * (a.moveSpeed * 1.75 + 1.8);
     }
 
-    // Ice Wisp bob & shard orbit
+    // Ice Wisp bob & shard orbit (glows brighter during snow storms!)
     if (a.species === 'ice_wisp') {
       r.bodyPivot.position.y = r.baseBodyY + Math.sin(elapsed * 2.5 + a.phase) * 0.22;
       if (r.orbitRing) {
@@ -2037,7 +2217,8 @@ export class AnimalSystem {
         r.orbitRing.rotation.x = Math.sin(elapsed * 1.3 + a.phase) * 0.25;
       }
       if (r.glowSprite) {
-        const s = (isNight ? 2.05 : 1.35) + Math.sin(elapsed * 3.4 + a.phase) * 0.16;
+        const stormGlow = weatherKind === 'snow_storm' ? weatherIntensity * 0.55 : 0;
+        const s = (isNight ? 2.05 : 1.35) + stormGlow + Math.sin(elapsed * 3.4 + a.phase) * 0.16;
         r.glowSprite.scale.setScalar(s);
       }
       return;

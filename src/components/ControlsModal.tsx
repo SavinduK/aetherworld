@@ -29,7 +29,7 @@ const PC_CONTROLS: readonly ControlBinding[] = [
 const ANDROID_CONTROLS: readonly ControlBinding[] = [
   { input: 'Arrow Pad', action: 'Move', detail: 'Bottom-left 4-direction touch pad' },
   { input: 'Swipe Screen', action: 'Look Around', detail: 'Drag anywhere on the open screen' },
-  { input: 'Low Button', action: 'Crouch', detail: 'Tap to toggle stealth · lowers visibility to predators' },
+  { input: 'Crouch Button', action: 'Crouch', detail: 'Tap to toggle stealth · lowers visibility to predators' },
   { input: 'Jump Button', action: 'Jump', detail: 'Tap or hold bottom-right circle' },
   { input: 'Run Button', action: 'Sprint', detail: 'Hold while moving to sprint' },
   { input: 'Cast Button', action: 'Cast / Use Tool', detail: 'Hold to cast spell or swing equipped tool' },

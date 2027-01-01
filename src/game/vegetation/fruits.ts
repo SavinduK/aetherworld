@@ -358,6 +358,7 @@ export class EcosystemSystem {
   private lastRadiusCheckZ = Number.NaN;
   private starterSeeded = false;
   private visible = true;
+  private rainGrowthBoost = 1.0;
 
   private readonly activeRadius: number;
   private readonly maxFruits: number;
@@ -816,7 +817,7 @@ export class EcosystemSystem {
         f.z = plant.z + f.offsetZ * plant.scale;
 
         if (f.growth < 1) {
-          f.growth = Math.min(1, f.growth + dt / spec.growSec);
+          f.growth = Math.min(1, f.growth + (dt * this.rainGrowthBoost) / spec.growSec);
         } else {
           f.ripeAge += dt;
           if (f.ripeAge >= f.hangRipeSec) {
@@ -905,7 +906,9 @@ export class EcosystemSystem {
     originX: number,
     originZ: number,
     undergroundFactor: number,
+    rainBoost = 1.0,
   ): void {
+    this.rainGrowthBoost = Math.max(1, rainBoost);
     const isHidden = undergroundFactor >= 0.35;
     if (isHidden) {
       if (this.visible) {
@@ -920,7 +923,7 @@ export class EcosystemSystem {
     this.lastRadiusCheckZ = playerZ;
 
     // Seed initial hanging & fallen fruits once chunks near spawn finish loading
-    this.spawnTimer += dt;
+    this.spawnTimer += dt * this.rainGrowthBoost;
     if (!this.starterSeeded) {
       if (this.spawnTimer >= 0.25) {
         this.spawnTimer = 0;

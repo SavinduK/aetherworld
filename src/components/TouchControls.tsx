@@ -141,16 +141,16 @@ export function TouchControls({
   });
 
   const btnBase =
-    'flex h-11 w-11 sm:h-13 sm:w-13 touch-none select-none items-center justify-center rounded-lg border transition-transform duration-100';
+    'flex h-14 w-14 sm:h-16 sm:w-16 touch-none select-none items-center justify-center rounded-xl border transition-transform duration-100';
   const arrowIdle =
-    'border-white/22 bg-[#132029]/62 text-[#eef5f7] active:scale-95';
+    'border-white/24 bg-[#132029]/66 text-[#eef5f7] active:scale-95';
   const arrowActive =
-    'border-[#f5d080]/80 bg-[#f5c768]/85 text-[#17242b] scale-95';
+    'border-[#f5d080]/85 bg-[#f5c768]/88 text-[#17242b] scale-95';
 
   return (
     <div className="pointer-events-none fixed inset-x-0 bottom-0 z-15 flex items-end justify-between p-3 sm:p-4 md:p-6">
-      {/* Left: Four directional arrow keys */}
-      <div className="pointer-events-auto grid grid-cols-3 grid-rows-3 gap-1 sm:gap-1.5">
+      {/* Left: Enlarged four directional movement controls */}
+      <div className="pointer-events-auto grid grid-cols-3 grid-rows-3 gap-1.5 sm:gap-2">
         <div />
         <button
           type="button"
@@ -158,7 +158,7 @@ export function TouchControls({
           className={`${btnBase} ${pressedArrows.up ? arrowActive : arrowIdle}`}
           {...bindArrow('up')}
         >
-          <ChevronUp className="h-5 w-5 sm:h-6 sm:w-6" />
+          <ChevronUp className="h-7 w-7 sm:h-8 sm:w-8" />
         </button>
         <div />
 
@@ -168,10 +168,10 @@ export function TouchControls({
           className={`${btnBase} ${pressedArrows.left ? arrowActive : arrowIdle}`}
           {...bindArrow('left')}
         >
-          <ChevronLeft className="h-5 w-5 sm:h-6 sm:w-6" />
+          <ChevronLeft className="h-7 w-7 sm:h-8 sm:w-8" />
         </button>
         <div className="flex items-center justify-center">
-          <div className="h-2 w-2 rounded-full bg-white/18" />
+          <div className="h-2.5 w-2.5 rounded-full bg-white/20" />
         </div>
         <button
           type="button"
@@ -179,7 +179,7 @@ export function TouchControls({
           className={`${btnBase} ${pressedArrows.right ? arrowActive : arrowIdle}`}
           {...bindArrow('right')}
         >
-          <ChevronRight className="h-5 w-5 sm:h-6 sm:w-6" />
+          <ChevronRight className="h-7 w-7 sm:h-8 sm:w-8" />
         </button>
 
         <div />
@@ -189,96 +189,101 @@ export function TouchControls({
           className={`${btnBase} ${pressedArrows.down ? arrowActive : arrowIdle}`}
           {...bindArrow('down')}
         >
-          <ChevronDown className="h-5 w-5 sm:h-6 sm:w-6" />
+          <ChevronDown className="h-7 w-7 sm:h-8 sm:w-8" />
         </button>
         <div />
       </div>
 
-      {/* Right: Crouch, Jump, Run, and Lightning Cast buttons */}
-      <div className="pointer-events-auto flex items-end gap-2 sm:gap-3">
-        {onCrouchChange && (
+      {/* Right: Run & Crouch stacked along the right edge with Jump, Shield & Cast */}
+      <div className="pointer-events-auto flex items-end gap-2.5 sm:gap-3">
+        <div className="flex items-end gap-2 sm:gap-2.5">
           <button
             type="button"
-            aria-label="Toggle crouch"
-            onPointerDown={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              onCrouchChange(!crouching);
-            }}
-            onTouchStart={(e) => e.stopPropagation()}
-            onContextMenu={(e) => e.preventDefault()}
-            className={`flex h-11 w-11 sm:h-12 sm:w-12 touch-none select-none flex-col items-center justify-center rounded-full border text-[9px] font-semibold tracking-wide transition-transform duration-100 ${
-              crouching
-                ? 'scale-95 border-[#7be3f5] bg-[#36bfff]/85 text-[#0c1d28]'
+            aria-label="Jump"
+            {...bindHoldButton(jumpPointersRef, setJumpHeld, onJumpChange)}
+            className={`flex h-13 w-13 sm:h-15 sm:w-15 touch-none select-none flex-col items-center justify-center rounded-full border text-[9px] sm:text-[10px] font-semibold tracking-wide transition-transform duration-100 ${
+              jumpHeld
+                ? 'scale-95 border-[#f5d080] bg-[#f5c768]/90 text-[#17242b]'
                 : 'border-white/24 bg-[#132029]/66 text-[#eef5f7]'
             }`}
           >
-            <ChevronDown className="h-4 w-4" />
-            <span className="mt-0.5 leading-none">Low</span>
+            <ArrowUpToLine className="h-4.5 w-4.5 sm:h-5 sm:w-5" />
+            <span className="mt-0.5">Jump</span>
           </button>
-        )}
 
-        <button
-          type="button"
-          aria-label="Jump"
-          {...bindHoldButton(jumpPointersRef, setJumpHeld, onJumpChange)}
-          className={`flex h-12 w-12 sm:h-14 sm:w-14 touch-none select-none flex-col items-center justify-center rounded-full border text-[9px] sm:text-[10px] font-semibold tracking-wide transition-transform duration-100 ${
-            jumpHeld
-              ? 'scale-95 border-[#f5d080] bg-[#f5c768]/90 text-[#17242b]'
-              : 'border-white/24 bg-[#132029]/66 text-[#eef5f7]'
-          }`}
-        >
-          <ArrowUpToLine className="h-4 w-4 sm:h-5 sm:w-5" />
-          <span className="mt-0.5">Jump</span>
-        </button>
+          {shieldUnlocked && offHandSpell === 'shield' && (
+            <button
+              type="button"
+              aria-label="Raise shield"
+              {...bindHoldButton(blockPointersRef, setBlockHeld, onBlockChange)}
+              className={`flex h-14 w-14 sm:h-16 sm:w-16 touch-none select-none flex-col items-center justify-center rounded-full border-2 text-[9px] sm:text-[10px] font-semibold tracking-wide transition-transform duration-100 ${
+                isBlocking || blockHeld
+                  ? 'scale-95 border-[#fff0a6] bg-[#f5b82e]/90 text-[#1b1608] shadow-[0_0_22px_rgba(245,184,46,0.68)]'
+                  : manaExhausted
+                    ? 'border-white/18 bg-[#1f2c34]/68 text-[#8ea2ae]'
+                    : 'border-[#f5b82e]/75 bg-[#282112]/78 text-[#fff0a6]'
+              }`}
+            >
+              <Shield className="h-4.5 w-4.5 sm:h-5 sm:w-5" />
+              <span className="mt-0.5">Shield</span>
+            </button>
+          )}
+        </div>
 
-        <button
-          type="button"
-          aria-label="Sprint"
-          {...bindHoldButton(sprintPointersRef, setSprintHeld, onSprintChange)}
-          className={`flex h-12 w-12 sm:h-14 sm:w-14 touch-none select-none flex-col items-center justify-center rounded-full border text-[9px] sm:text-[10px] font-semibold tracking-wide transition-transform duration-100 ${
-            sprintHeld
-              ? 'scale-95 border-[#f5d080] bg-[#f5c768]/90 text-[#17242b]'
-              : 'border-white/24 bg-[#132029]/66 text-[#eef5f7]'
-          }`}
-        >
-          <FastForward className="h-4 w-4 sm:h-5 sm:w-5" />
-          <span className="mt-0.5">Run</span>
-        </button>
+        {/* Far-right vertical column: Crouch, Run, and Cast */}
+        <div className="flex flex-col items-center gap-2 sm:gap-2.5">
+          {onCrouchChange && (
+            <button
+              type="button"
+              aria-label="Toggle crouch"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onCrouchChange(!crouching);
+              }}
+              onTouchStart={(e) => e.stopPropagation()}
+              onContextMenu={(e) => e.preventDefault()}
+              className={`flex h-13 w-13 sm:h-14 sm:w-14 touch-none select-none flex-col items-center justify-center rounded-full border text-[9px] sm:text-[10px] font-semibold tracking-wide transition-transform duration-100 ${
+                crouching
+                  ? 'scale-95 border-[#7be3f5] bg-[#36bfff]/85 text-[#0c1d28]'
+                  : 'border-white/24 bg-[#132029]/66 text-[#eef5f7]'
+              }`}
+            >
+              <ChevronDown className="h-4.5 w-4.5" />
+              <span className="mt-0.5 leading-none">Crouch</span>
+            </button>
+          )}
 
-        {shieldUnlocked && offHandSpell === 'shield' && (
           <button
             type="button"
-            aria-label="Raise shield"
-            {...bindHoldButton(blockPointersRef, setBlockHeld, onBlockChange)}
-            className={`flex h-13 w-13 sm:h-15 sm:w-15 touch-none select-none flex-col items-center justify-center rounded-full border-2 text-[9px] sm:text-[10px] font-semibold tracking-wide transition-transform duration-100 ${
-              isBlocking || blockHeld
-                ? 'scale-95 border-[#fff0a6] bg-[#f5b82e]/90 text-[#1b1608] shadow-[0_0_22px_rgba(245,184,46,0.68)]'
-                : manaExhausted
-                  ? 'border-white/18 bg-[#1f2c34]/68 text-[#8ea2ae]'
-                  : 'border-[#f5b82e]/75 bg-[#282112]/78 text-[#fff0a6]'
+            aria-label="Sprint"
+            {...bindHoldButton(sprintPointersRef, setSprintHeld, onSprintChange)}
+            className={`flex h-13 w-13 sm:h-14 sm:w-14 touch-none select-none flex-col items-center justify-center rounded-full border text-[9px] sm:text-[10px] font-semibold tracking-wide transition-transform duration-100 ${
+              sprintHeld
+                ? 'scale-95 border-[#f5d080] bg-[#f5c768]/90 text-[#17242b]'
+                : 'border-white/24 bg-[#132029]/66 text-[#eef5f7]'
             }`}
           >
-            <Shield className="h-4 w-4 sm:h-5 sm:w-5" />
-            <span className="mt-0.5">Shield</span>
+            <FastForward className="h-4.5 w-4.5 sm:h-5 sm:w-5" />
+            <span className="mt-0.5 leading-none">Run</span>
           </button>
-        )}
 
-        <button
-          type="button"
-          aria-label="Cast lightning attack"
-          {...bindHoldButton(actionPointersRef, setActionHeld, onActionChange)}
-          className={`flex h-15 w-15 sm:h-18 sm:w-18 touch-none select-none flex-col items-center justify-center rounded-full border-2 text-[9px] sm:text-[10px] font-semibold tracking-wide transition-transform duration-100 ${
-            isCasting || actionHeld
-              ? 'scale-95 border-[#e3f9ff] bg-[#36bfff]/90 text-[#0c1d28] shadow-[0_0_24px_rgba(74,210,255,0.65)]'
-              : manaExhausted
-                ? 'border-white/18 bg-[#1f2c34]/68 text-[#8ea2ae]'
-                : 'border-[#7be2ff]/70 bg-[#132938]/76 text-[#dff7ff]'
-          }`}
-        >
-          <Zap className="h-5 w-5 sm:h-6 sm:w-6" />
-          <span className="mt-0.5">Cast</span>
-        </button>
+          <button
+            type="button"
+            aria-label="Cast lightning attack"
+            {...bindHoldButton(actionPointersRef, setActionHeld, onActionChange)}
+            className={`flex h-16 w-16 sm:h-18 sm:w-18 touch-none select-none flex-col items-center justify-center rounded-full border-2 text-[9px] sm:text-[10px] font-semibold tracking-wide transition-transform duration-100 ${
+              isCasting || actionHeld
+                ? 'scale-95 border-[#e3f9ff] bg-[#36bfff]/90 text-[#0c1d28] shadow-[0_0_24px_rgba(74,210,255,0.65)]'
+                : manaExhausted
+                  ? 'border-white/18 bg-[#1f2c34]/68 text-[#8ea2ae]'
+                  : 'border-[#7be2ff]/70 bg-[#132938]/76 text-[#dff7ff]'
+            }`}
+          >
+            <Zap className="h-5 w-5 sm:h-6 sm:w-6" />
+            <span className="mt-0.5">Cast</span>
+          </button>
+        </div>
       </div>
     </div>
   );

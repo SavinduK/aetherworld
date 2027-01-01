@@ -30,6 +30,8 @@ export interface RenderRig {
   updateTimeOfDay: (
     timeOfDay: number,
     undergroundFactor: number,
+    weatherIntensity?: number,
+    isSnowStorm?: boolean,
   ) => { isNight: boolean; phase: 'dawn' | 'day' | 'dusk' | 'night' };
   renderFrame: () => void;
   setRuinHoles: (
@@ -573,6 +575,14 @@ export function createRenderRig(container: HTMLElement): RenderRig {
   const baseSunDir = sunDir.clone().normalize();
   const skyUniforms = (skyMesh.material as THREE.ShaderMaterial).uniforms;
 
+  const rainZenith = new THREE.Color('#3b4a59');
+  const rainMid = new THREE.Color('#5a6b7a');
+  const rainHorizon = new THREE.Color('#7f909e');
+  const snowZenith = new THREE.Color('#6f7e8e');
+  const snowMid = new THREE.Color('#97a7b6');
+  const snowHorizon = new THREE.Color('#cfdce6');
+  let stormFogScale = 1.0;
+
   const updateUndergroundAtmosphere = (ug: number): void => {
     const t = Math.max(0, Math.min(1, ug));
     currentUnderground = t;
@@ -583,8 +593,8 @@ export function createRenderRig(container: HTMLElement): RenderRig {
     }
     if (scene.fog instanceof THREE.Fog) {
       scene.fog.color.lerpColors(fogColor, chamberFogColor, t);
-      scene.fog.near = outdoorFogNear * (1 - t) + 12.5 * t;
-      scene.fog.far = outdoorFogFar * (1 - t) + 38.0 * t;
+      scene.fog.near = outdoorFogNear * stormFogScale * (1 - t) + 12.5 * t;
+      scene.fog.far = outdoorFogFar * stormFogScale * (1 - t) + 38.0 * t;
     }
     skyMesh.visible = t < 0.94;
     if (bloomPass) {
@@ -596,6 +606,8 @@ export function createRenderRig(container: HTMLElement): RenderRig {
   const updateTimeOfDay = (
     timeOfDay: number,
     undergroundFactor: number,
+    weatherIntensity = 0,
+    isSnowStorm = false,
   ): { isNight: boolean; phase: 'dawn' | 'day' | 'dusk' | 'night' } => {
     // timeOfDay in [0, 1): 0.0 = midnight, 0.25 = 06:00, 0.5 = noon, 0.75 = 18:00
     const hour = (((timeOfDay % 1) + 1) % 1) * 24;
@@ -603,6 +615,7 @@ export function createRenderRig(container: HTMLElement): RenderRig {
     const elev = Math.sin(angle); // -1 midnight .. +1 midday
     const dayFactor = THREE.MathUtils.smoothstep(elev, -0.18, 0.26);
     const duskFactor = Math.max(0, 1 - Math.abs(elev) / 0.26) * 0.78;
+    const wi = Math.max(0, Math.min(1, weatherIntensity));
 
     const isNight = hour >= 19.5 || hour < 5.5;
     let phase: 'dawn' | 'day' | 'dusk' | 'night' = 'day';
@@ -629,6 +642,18 @@ export function createRenderRig(container: HTMLElement): RenderRig {
     tmpSunColor.lerpColors(nightSunColor, daySunColor, dayFactor).lerp(duskSunColor, duskFactor * 0.68);
     tmpHemiSky.lerpColors(nightHemiSky, dayHemiSky, dayFactor);
 
+    // Subtle overcast sky/fog tint scaled by daylight so nights stay moody & readable
+    if (wi > 0.01) {
+      const stormBlend = wi * (isSnowStorm ? 0.78 : 0.66) * (0.35 + 0.65 * dayFactor);
+      tmpSkyZenith.lerp(isSnowStorm ? snowZenith : rainZenith, stormBlend);
+      tmpSkyMid.lerp(isSnowStorm ? snowMid : rainMid, stormBlend);
+      tmpSkyHorizon.lerp(isSnowStorm ? snowHorizon : rainHorizon, stormBlend);
+      tmpHemiSky.lerp(isSnowStorm ? snowHorizon : rainHorizon, stormBlend * 0.6);
+      stormFogScale = 1 - wi * (isSnowStorm ? 0.56 : 0.34);
+    } else {
+      stormFogScale = 1.0;
+    }
+
     skyUniforms.uZenith.value.copy(tmpSkyZenith);
     skyUniforms.uMidSky.value.copy(tmpSkyMid);
     skyUniforms.uHorizon.value.copy(tmpSkyHorizon);
@@ -641,11 +666,11 @@ export function createRenderRig(container: HTMLElement): RenderRig {
 
     const ug = Math.max(0, Math.min(1, undergroundFactor));
     starPoints.position.copy(skyMesh.position);
-    starPoints.visible = ug < 0.85 && dayFactor < 0.65;
-    starMat.opacity = Math.max(0, 1 - dayFactor * 1.9) * (1 - ug) * 0.92;
+    starPoints.visible = ug < 0.85 && dayFactor < 0.65 && wi < 0.85;
+    starMat.opacity = Math.max(0, 1 - dayFactor * 1.9) * (1 - ug) * (1 - wi * 0.92) * 0.92;
 
-    const outdoorSunInt = 0.78 + 1.77 * dayFactor;
-    const outdoorHemiInt = 0.42 + 0.36 * dayFactor;
+    const outdoorSunInt = (0.78 + 1.77 * dayFactor) * (1 - wi * (isSnowStorm ? 0.38 : 0.42));
+    const outdoorHemiInt = (0.42 + 0.36 * dayFactor) * (1 + wi * (isSnowStorm ? 0.14 : -0.06));
     sunLight.intensity = outdoorSunInt * (1 - ug * 0.90);
     hemiLight.intensity = outdoorHemiInt * (1 - ug * 0.42);
     updateUndergroundAtmosphere(ug);

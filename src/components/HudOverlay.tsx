@@ -1,10 +1,9 @@
-import { Backpack, Moon, Pause, Sun, Sunrise, Sunset, Volume2, VolumeX } from 'lucide-react';
+import { useRef } from 'react';
+import { Backpack, Pause } from 'lucide-react';
 import { GameHudState } from '../game/types';
 
 interface HudOverlayProps {
   hud: GameHudState;
-  muted: boolean;
-  onToggleMute: () => void;
   onPause: () => void;
   onOpenInventory: () => void;
   onInteract: () => void;
@@ -12,18 +11,52 @@ interface HudOverlayProps {
 
 export function HudOverlay({
   hud,
-  muted,
-  onToggleMute,
   onPause,
   onOpenInventory,
   onInteract,
 }: HudOverlayProps) {
+  const lastInteractAtRef = useRef(0);
   const lifePct = Math.max(0, Math.min(100, (hud.life / hud.maxLife) * 100));
   const manaPct = Math.max(0, Math.min(100, (hud.mana / hud.maxMana) * 100));
   const hungerPct = Math.max(0, Math.min(100, (hud.hunger / hud.maxHunger) * 100));
 
+  const triggerInteract = () => {
+    const now = performance.now();
+    if (now - lastInteractAtRef.current < 180) return;
+    lastInteractAtRef.current = now;
+    onInteract();
+  };
+
   return (
-    <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-4 md:p-5">
+    <>
+      {/* Contextual interact button/prompt sits above TouchControls (z-25 > z-15) for reliable mobile taps */}
+      {hud.interactPrompt && (
+        <button
+          type="button"
+          onPointerDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            triggerInteract();
+          }}
+          onTouchStart={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            triggerInteract();
+          }}
+          onContextMenu={(e) => e.preventDefault()}
+          className="pointer-events-auto fixed bottom-44 left-1/2 z-25 flex min-h-12 -translate-x-1/2 cursor-pointer touch-none select-none items-center gap-2.5 rounded-lg border border-[#f5d080]/70 bg-[#132029]/92 px-5 py-2.5 text-sm font-semibold text-[#fff4d6] shadow-[0_8px_22px_rgba(6,12,18,0.55)] transition-transform hover:scale-105 hover:bg-[#1c2e3b]/95 active:scale-95 sm:bottom-36"
+        >
+          {hud.interactKey && (
+            <span className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#f5d080]/70 bg-[#f5c768]/20 text-xs font-bold text-[#ffe29e]">
+              {hud.interactKey}
+            </span>
+          )}
+          <span>{hud.interactPrompt}</span>
+        </button>
+      )}
+
+      <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-4 md:p-5">
       {/* Crisp subtle static targeting reticle at center */}
       <div className="pointer-events-none fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2">
         <div
@@ -45,22 +78,6 @@ export function HudOverlay({
         >
           {hud.logToastText}
         </div>
-      )}
-
-      {/* Contextual interact button/prompt when inside secret chamber near bed, chest, or crystal */}
-      {hud.interactPrompt && (
-        <button
-          type="button"
-          onClick={onInteract}
-          className="pointer-events-auto fixed bottom-36 left-1/2 flex -translate-x-1/2 cursor-pointer items-center gap-2 rounded-lg border border-[#f5d080]/65 bg-[#132029]/90 px-4 py-2 text-sm font-medium text-[#fff4d6] shadow-[0_6px_18px_rgba(6,12,18,0.48)] transition-transform hover:scale-105 hover:bg-[#1c2e3b]/95 active:scale-95"
-        >
-          {hud.interactKey && (
-            <span className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#f5d080]/70 bg-[#f5c768]/20 text-xs font-bold text-[#ffe29e]">
-              {hud.interactKey}
-            </span>
-          )}
-          <span>{hud.interactPrompt}</span>
-        </button>
       )}
 
       {/* Top row: Life & Mana bars cleanly anchored top-left (no numbers), Mute/Pause top-right */}
@@ -253,28 +270,13 @@ export function HudOverlay({
         </div>
 
         <div className="pointer-events-auto flex items-center gap-2">
-          <div
-            className="flex h-10 items-center gap-2 rounded-md border border-[#f5d080]/26 bg-[#14212a]/80 px-3 text-xs font-semibold tracking-wider text-[#f4f1e6] shadow-[0_4px_12px_rgba(8,14,20,0.28)]"
-            aria-label={`Time ${hud.clockText} (${hud.timePhase})`}
-          >
-            {hud.timePhase === 'night' ? (
-              <Moon className="h-3.5 w-3.5 text-[#a9c8ff]" aria-hidden="true" />
-            ) : hud.timePhase === 'dawn' ? (
-              <Sunrise className="h-3.5 w-3.5 text-[#ffbe85]" aria-hidden="true" />
-            ) : hud.timePhase === 'dusk' ? (
-              <Sunset className="h-3.5 w-3.5 text-[#ff9b70]" aria-hidden="true" />
-            ) : (
-              <Sun className="h-3.5 w-3.5 text-[#ffd978]" aria-hidden="true" />
-            )}
-            <span className="tabular-nums">{hud.clockText}</span>
-          </div>
-
           <button
             type="button"
             onClick={onOpenInventory}
+            onTouchStart={(e) => e.stopPropagation()}
             aria-label="Open inventory"
             title="Inventory (I)"
-            className="flex h-10 items-center gap-1.5 rounded-md border border-[#f5d080]/28 bg-[#14212a]/80 px-2.5 text-xs font-semibold text-[#f4f1e6] transition-colors hover:bg-[#1e313e]/92 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+            className="flex h-10 touch-manipulation items-center gap-1.5 rounded-md border border-[#f5d080]/28 bg-[#14212a]/80 px-2.5 text-xs font-semibold text-[#f4f1e6] transition-colors hover:bg-[#1e313e]/92 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
           >
             <Backpack className="h-4 w-4 text-[#ffd978]" />
             <span className="tabular-nums text-[11px] text-[#dce4e8]">
@@ -284,25 +286,17 @@ export function HudOverlay({
 
           <button
             type="button"
-            onClick={onToggleMute}
-            aria-label={muted ? 'Unmute audio' : 'Mute audio'}
-            title={muted ? 'Unmute audio' : 'Mute audio'}
-            className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-md border border-[#f5d080]/22 bg-[#14212a]/76 text-[#f4f7f8] transition-colors hover:bg-[#1e313e]/92 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
-          >
-            {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
-          </button>
-
-          <button
-            type="button"
             onClick={onPause}
+            onTouchStart={(e) => e.stopPropagation()}
             aria-label="Pause game"
             title="Pause"
-            className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-md border border-[#f5d080]/22 bg-[#14212a]/76 text-[#f4f7f8] transition-colors hover:bg-[#1e313e]/92 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+            className="flex h-10 w-10 cursor-pointer touch-manipulation items-center justify-center rounded-md border border-[#f5d080]/22 bg-[#14212a]/76 text-[#f4f7f8] transition-colors hover:bg-[#1e313e]/92 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
           >
             <Pause className="h-4 w-4" />
           </button>
         </div>
       </div>
-    </div>
+      </div>
+    </>
   );
 }
